@@ -140,7 +140,8 @@ async function main() {
             ...process.env,
             TEST_AI_BASE_URL: `http://127.0.0.1:${aiPort}`,
             AI_FORECAST_URL: `http://127.0.0.1:${aiPort}/predict-spending`,
-            AI_SERVICE_TOKEN: aiToken
+            AI_SERVICE_TOKEN: aiToken,
+            TEST_JWT_SECRET: 'isolated_test_jwt_secret_1234567890'
         };
 
         await runScript('test_security_isolation.js', { ...baseTestEnv, TEST_SERVER_URL: `http://127.0.0.1:${nodePort}` });

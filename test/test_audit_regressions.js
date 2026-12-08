@@ -1,9 +1,11 @@
 const assert = require('assert');
 const http = require('http');
+const jwt = require('jsonwebtoken');
 
 const SERVER_URL = process.env.TEST_SERVER_URL || 'http://localhost:3000';
 const AI_BASE_URL = process.env.TEST_AI_BASE_URL || 'http://127.0.0.1:8000';
 const AI_TOKEN = process.env.AI_SERVICE_TOKEN || '';
+const TEST_JWT_SECRET = process.env.TEST_JWT_SECRET || '';
 
 function request(baseUrl, method, reqPath, body = null, headers = {}) {
     return new Promise((resolve, reject) => {
@@ -209,6 +211,66 @@ async function run() {
     });
     assert.strictEqual(logoutRes.status, 200);
     console.log('6. Logout Flow: PASS');
+
+    // 7. JWT 9.x signing, verification, invalid/expired/algorithm-restriction checks
+    const unauthSession = await request(SERVER_URL, 'GET', '/api/session');
+    assert.strictEqual(unauthSession.status, 401, 'Missing token must return 401');
+
+    const malformedRes = await request(SERVER_URL, 'GET', '/api/session', null, {
+        Authorization: 'Bearer not.a.valid.jwt'
+    });
+    assert.strictEqual(malformedRes.status, 403, 'Malformed JWT must return 403');
+
+    const b64 = obj => Buffer.from(JSON.stringify(obj)).toString('base64url');
+    const unsignedToken = `${b64({ alg: 'none', typ: 'JWT' })}.${b64({ id: '000000000000000000000001', username: 'attacker' })}.`;
+    const unsignedRes = await request(SERVER_URL, 'GET', '/api/session', null, {
+        Authorization: 'Bearer ' + unsignedToken
+    });
+    assert.strictEqual(unsignedRes.status, 403, 'Unsigned alg=none JWT must return 403');
+
+    const wrongSigToken = jwt.sign({ id: '000000000000000000000001', username: 'attacker' }, 'wrong_secret_1234567890', {
+        algorithm: 'HS256',
+        expiresIn: '1h'
+    });
+    const wrongSigRes = await request(SERVER_URL, 'GET', '/api/session', null, {
+        Authorization: 'Bearer ' + wrongSigToken
+    });
+    assert.strictEqual(wrongSigRes.status, 403, 'JWT signed with wrong secret must return 403');
+
+    const apiLogin = await request(SERVER_URL, 'POST', '/api/login', {
+        username: userMain.username,
+        password: userMain.password
+    });
+    assert.strictEqual(apiLogin.status, 200);
+    assert.ok(apiLogin.body.token, 'Non-browser login should return JWT');
+    const decodedComplete = jwt.decode(apiLogin.body.token, { complete: true });
+    assert.strictEqual(decodedComplete.header.alg, 'HS256', 'Issued JWT must use HS256');
+    assert.strictEqual(decodedComplete.payload.username, userMain.username);
+    assert.strictEqual(decodedComplete.payload.exp - decodedComplete.payload.iat, 86400, 'JWT TTL must be 24h');
+
+    if (TEST_JWT_SECRET) {
+        const verifiedPayload = jwt.verify(apiLogin.body.token, TEST_JWT_SECRET, { algorithms: ['HS256'] });
+        assert.strictEqual(verifiedPayload.username, userMain.username);
+
+        const expiredToken = jwt.sign({ id: verifiedPayload.id, username: userMain.username }, TEST_JWT_SECRET, {
+            algorithm: 'HS256',
+            expiresIn: -10
+        });
+        const expiredRes = await request(SERVER_URL, 'GET', '/api/session', null, {
+            Authorization: 'Bearer ' + expiredToken
+        });
+        assert.strictEqual(expiredRes.status, 403, 'Expired JWT must return 403');
+
+        const hs512Token = jwt.sign({ id: verifiedPayload.id, username: userMain.username }, TEST_JWT_SECRET, {
+            algorithm: 'HS512',
+            expiresIn: '1h'
+        });
+        const hs512Res = await request(SERVER_URL, 'GET', '/api/session', null, {
+            Authorization: 'Bearer ' + hs512Token
+        });
+        assert.strictEqual(hs512Res.status, 403, 'HS512 JWT must be rejected when HS256 is required');
+    }
+    console.log('7. JWT 9.x Signing, Verification, Expiry & Alg Restriction: PASS');
 
     console.log('\n==================================================');
     console.log('ALL AUDIT REGRESSION TESTS PASSED! ✅');
