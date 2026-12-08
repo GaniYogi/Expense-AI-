@@ -64,14 +64,31 @@ let username = localStorage.getItem('username') || 'User';
 
 // ─── API HELPERS ──────────────────────────────────────────────────────────────
 async function apiRequest(path, options = {}) {
-    const response = await fetch(API_URL + path, {
-        ...options,
-        credentials: 'same-origin',
-        headers: {
-            ...(options.body ? { 'Content-Type': 'application/json' } : {}),
-            ...options.headers
+    const isAiCall = path.startsWith('/api/ai/') || path === '/api/parse-sms' || path === '/api/ai-categorize';
+    const timeoutMs = options.timeoutMs ?? (isAiCall ? 85000 : 20000);
+    const controller = new AbortController();
+    const timeoutId = setTimeout(() => controller.abort(), timeoutMs);
+    let response;
+    try {
+        response = await fetch(API_URL + path, {
+            ...options,
+            signal: options.signal || controller.signal,
+            credentials: 'same-origin',
+            headers: {
+                ...(options.body ? { 'Content-Type': 'application/json' } : {}),
+                ...options.headers
+            }
+        });
+    } catch (err) {
+        if (err && err.name === 'AbortError') {
+            throw new Error(isAiCall
+                ? '⚠️ AI service did not become available in time while waking up. Please try again in a few seconds.'
+                : 'Request timed out. Please try again.');
         }
-    });
+        throw err;
+    } finally {
+        clearTimeout(timeoutId);
+    }
     const result = await response.json().catch(() => ({}));
     if (response.status === 401 || response.status === 403) {
         logout();
@@ -80,10 +97,63 @@ async function apiRequest(path, options = {}) {
     if (!response.ok) throw new Error(result.error || result.detail || 'Request failed');
     return result;
 }
-const apiGet = path => apiRequest(path);
-const apiPost = (path, data) => apiRequest(path, { method: 'POST', body: JSON.stringify(data) });
-const apiPut = (path, data) => apiRequest(path, { method: 'PUT', body: JSON.stringify(data) });
-const apiDelete = path => apiRequest(path, { method: 'DELETE' });
+const apiGet = (path, extraOptions = {}) => apiRequest(path, extraOptions);
+const apiPost = (path, data, extraOptions = {}) => apiRequest(path, { ...extraOptions, method: 'POST', body: JSON.stringify(data) });
+const apiPut = (path, data, extraOptions = {}) => apiRequest(path, { ...extraOptions, method: 'PUT', body: JSON.stringify(data) });
+const apiDelete = (path, extraOptions = {}) => apiRequest(path, { ...extraOptions, method: 'DELETE' });
+
+function generateIdempotencyKey() {
+    if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
+        return crypto.randomUUID();
+    }
+    return `${Date.now()}-${Math.random().toString(16).slice(2)}`;
+}
+
+function scheduleAiWakeNotice(onWake, delayMs = 2500) {
+    let active = true;
+    const timer = setTimeout(() => {
+        if (active) onWake();
+    }, delayMs);
+    return () => {
+        active = false;
+        clearTimeout(timer);
+    };
+}
+
+function renderAiWakeLoadingHtml(detailText) {
+    return `
+        <div style="font-size:0.88rem;color:#c7d2fe;padding:12px;background:rgba(99,102,241,0.1);border:1px solid rgba(99,102,241,0.28);border-radius:8px;line-height:1.5">
+            ⏳ <strong>Waking up AI service, please wait...</strong>
+            <div style="font-size:0.8rem;color:var(--text2);margin-top:4px">${escapeHtml(detailText)}</div>
+        </div>
+    `;
+}
+
+function setAiWakeBanner(el, mode, message) {
+    if (!el) return;
+    if (!mode || !message) {
+        el.classList.add('hidden');
+        el.textContent = '';
+        el.removeAttribute('style');
+        el.style.marginTop = '8px';
+        el.style.borderRadius = '8px';
+        el.style.padding = '8px 12px';
+        el.style.fontSize = '0.82rem';
+        el.style.lineHeight = '1.4';
+        return;
+    }
+    el.classList.remove('hidden');
+    el.textContent = message;
+    if (mode === 'error') {
+        el.style.background = 'rgba(239,68,68,0.12)';
+        el.style.border = '1px solid rgba(239,68,68,0.35)';
+        el.style.color = '#fca5a5';
+    } else {
+        el.style.background = 'rgba(99,102,241,0.12)';
+        el.style.border = '1px solid rgba(99,102,241,0.3)';
+        el.style.color = '#c7d2fe';
+    }
+}
 
 function escapeHtml(value) {
     return String(value ?? '').replace(/[&<>"']/g, character => ({
@@ -205,8 +275,13 @@ async function loadAnomalies() {
     const container = document.getElementById('ai-anomalies-container');
     if (!container) return;
 
+    const cancelWakeNotice = scheduleAiWakeNotice(() => {
+        container.innerHTML = renderAiWakeLoadingHtml('The AI service may be starting from sleep. This can take up to 75 seconds.');
+    });
+
     try {
         const res = await apiGet('/api/ai/anomalies');
+        cancelWakeNotice();
         
         if (res.status === 'insufficient_data') {
             container.innerHTML = `
@@ -268,9 +343,10 @@ async function loadAnomalies() {
         `).join('');
 
     } catch (err) {
+        cancelWakeNotice();
         container.innerHTML = `
             <div style="background:rgba(239,68,68,0.1);border:1px solid rgba(239,68,68,0.25);border-radius:10px;padding:12px;color:#fca5a5;font-size:0.86rem">
-                ⚠️ AI spending analysis is currently unavailable.
+                ${escapeHtml((err && err.message) || '⚠️ AI spending analysis is currently unavailable. Please refresh in a moment.')}
             </div>
         `;
     }
@@ -281,8 +357,13 @@ async function loadInsights() {
     const container = document.getElementById('ai-insights-container');
     if (!container) return;
 
+    const cancelWakeNotice = scheduleAiWakeNotice(() => {
+        container.innerHTML = renderAiWakeLoadingHtml('The AI service may be starting from sleep. This can take up to 75 seconds.');
+    });
+
     try {
         const res = await apiGet('/api/ai/insights');
+        cancelWakeNotice();
 
         if (res.status === 'insufficient_data') {
             container.innerHTML = `
@@ -345,9 +426,10 @@ async function loadInsights() {
         }).join('');
 
     } catch (err) {
+        cancelWakeNotice();
         container.innerHTML = `
             <div style="background:rgba(239,68,68,0.1);border:1px solid rgba(239,68,68,0.25);border-radius:10px;padding:12px;color:#fca5a5;font-size:0.86rem">
-                ⚠️ AI financial insights are currently unavailable.
+                ${escapeHtml((err && err.message) || '⚠️ AI financial insights are currently unavailable. Please refresh in a moment.')}
             </div>
         `;
     }
@@ -358,8 +440,13 @@ async function loadForecast() {
     const container = document.getElementById('ai-forecast-container');
     if (!container) return;
 
+    const cancelWakeNotice = scheduleAiWakeNotice(() => {
+        container.innerHTML = renderAiWakeLoadingHtml('The AI service may be starting from sleep. This can take up to 75 seconds.');
+    });
+
     try {
         const res = await apiGet('/api/ai/spending-forecast');
+        cancelWakeNotice();
 
         if (res.status === 'insufficient_data') {
             container.innerHTML = `
@@ -427,9 +514,10 @@ async function loadForecast() {
         `;
 
     } catch (err) {
+        cancelWakeNotice();
         container.innerHTML = `
             <div style="background:rgba(239,68,68,0.1);border:1px solid rgba(239,68,68,0.25);border-radius:10px;padding:12px;color:#fca5a5;font-size:0.86rem">
-                ⚠️ AI spending forecast is currently unavailable.
+                ${escapeHtml((err && err.message) || '⚠️ AI spending forecast is currently unavailable. Please refresh in a moment.')}
             </div>
         `;
     }
@@ -709,6 +797,7 @@ function openAddModal() {
     if (badge) { badge.style.display = 'none'; badge.textContent = ''; }
     const aiCard = document.getElementById('ai-analysis-card');
     if (aiCard) aiCard.classList.add('hidden');
+    setAiWakeBanner(document.getElementById('ai-wake-status'), null, '');
     document.getElementById('submit-expense-btn').textContent = 'Confirm & Save';
     document.getElementById('expense-modal').classList.remove('hidden');
 }
@@ -732,6 +821,7 @@ function openEditModal(id) {
     if (badge) { badge.style.display = 'none'; badge.textContent = ''; }
     const aiCard = document.getElementById('ai-analysis-card');
     if (aiCard) aiCard.classList.add('hidden');
+    setAiWakeBanner(document.getElementById('ai-wake-status'), null, '');
     document.getElementById('submit-expense-btn').textContent = 'Confirm & Save';
     document.getElementById('expense-modal').classList.remove('hidden');
 }
@@ -804,14 +894,24 @@ async function aiCategorize() {
     const desc = document.getElementById('expense-description').value.trim();
     if (!desc) { toast('Enter an expense description first', 'info'); return; }
 
-    const btn       = document.getElementById('ai-btn');
-    btn.disabled    = true;
-    btn.textContent = '🤖 AI is analyzing your expense...';
+    const btn        = document.getElementById('ai-btn');
+    const wakeBanner = document.getElementById('ai-wake-status');
+    btn.disabled     = true;
+    btn.textContent  = '🤖 AI is analyzing your expense...';
+    setAiWakeBanner(wakeBanner, null, '');
+
+    const cancelWakeNotice = scheduleAiWakeNotice(() => {
+        btn.textContent = '⏳ Waking up AI service...';
+        setAiWakeBanner(wakeBanner, 'waking', '⏳ Waking up AI service, please wait... This can take up to 75 seconds on the first request.');
+    });
 
     try {
         const result = await apiPost('/api/ai/categorize-expense', { description: desc });
-        
+        cancelWakeNotice();
+        setAiWakeBanner(wakeBanner, null, '');
+
         if (result.error) {
+            setAiWakeBanner(wakeBanner, 'error', result.error);
             toast(result.error, 'error');
             return;
         }
@@ -854,26 +954,42 @@ async function aiCategorize() {
 
         toast(`AI Analysis complete! Category: ${mappedCat} (${Math.round((result.confidence || 0.80) * 100)}%)`, 'success');
     } catch (err) {
-        toast(err.message || '⚠️ AI service unavailable. Please make sure the Python AI service is running.', 'error');
+        cancelWakeNotice();
+        const errMsg = (err && err.message) || '⚠️ AI service is unavailable. Please try again in a moment.';
+        setAiWakeBanner(wakeBanner, 'error', errMsg);
+        toast(errMsg, 'error');
     } finally {
+        cancelWakeNotice();
         btn.disabled    = false;
         btn.textContent = '✨ Categorize with AI';
     }
 }
 
 // ─── SMS PARSER ───────────────────────────────────────────────────────────────
+let savingSmsExpense = false;
+
 async function parseSMS() {
     const msg = document.getElementById('sms-input').value.trim();
     if (!msg) { toast('Please paste an SMS first.', 'info'); return; }
 
-    const btn       = document.getElementById('parse-sms-btn');
-    btn.disabled    = true;
-    btn.textContent = '🤖 AI is analyzing your SMS...';
+    const btn        = document.getElementById('parse-sms-btn');
+    const wakeBanner = document.getElementById('sms-wake-status');
+    btn.disabled     = true;
+    btn.textContent  = '🤖 AI is analyzing your SMS...';
+    setAiWakeBanner(wakeBanner, null, '');
+
+    const cancelWakeNotice = scheduleAiWakeNotice(() => {
+        btn.textContent = '⏳ Waking up AI service...';
+        setAiWakeBanner(wakeBanner, 'waking', '⏳ Waking up AI service, please wait... This can take up to 75 seconds on the first request.');
+    });
 
     try {
         const result = await apiPost('/api/parse-sms', { sms: msg });
-        
+        cancelWakeNotice();
+        setAiWakeBanner(wakeBanner, null, '');
+
         if (result.error) {
+            setAiWakeBanner(wakeBanner, 'error', result.error);
             toast(result.error, 'error');
             return;
         }
@@ -881,6 +997,7 @@ async function parseSMS() {
         const rawCat = result.category || 'Other';
         const mappedCat = CAT_MAP[rawCat] || (CATEGORIES.includes(rawCat) ? rawCat : 'Other');
         result.mappedCategory = mappedCat;
+        result._idempotencyKey = generateIdempotencyKey();
         window._smsResult = result;
 
         // Render card values
@@ -911,16 +1028,27 @@ async function parseSMS() {
         document.getElementById('sms-result').classList.add('visible');
         toast('SMS parsed successfully!', 'success');
     } catch (err) {
-        toast(err.message || '⚠️ AI service unavailable. Please make sure the Python AI service is running.', 'error');
+        cancelWakeNotice();
+        const errMsg = (err && err.message) || '⚠️ AI service is unavailable. Please try again in a moment.';
+        setAiWakeBanner(wakeBanner, 'error', errMsg);
+        toast(errMsg, 'error');
     } finally {
+        cancelWakeNotice();
         btn.disabled    = false;
         btn.textContent = '🤖 Analyze SMS';
     }
 }
 
 async function addSMSAsExpense() {
-    if (!window._smsResult) return;
+    if (savingSmsExpense || !window._smsResult) return;
     const res = window._smsResult;
+    if (!res._idempotencyKey) res._idempotencyKey = generateIdempotencyKey();
+
+    savingSmsExpense = true;
+    const saveBtn = document.getElementById('add-sms-expense-btn');
+    const editBtn = document.getElementById('edit-sms-expense-btn');
+    if (saveBtn) { saveBtn.disabled = true; saveBtn.textContent = '⏳ Saving...'; }
+    if (editBtn) editBtn.disabled = true;
 
     const data = {
         amount:          res.amount,
@@ -934,7 +1062,9 @@ async function addSMSAsExpense() {
     };
 
     try {
-        await apiPost('/api/expenses', data);
+        await apiPost('/api/expenses', data, {
+            headers: { 'Idempotency-Key': res._idempotencyKey }
+        });
         toast(res.transactionType === 'credit' ? 'Credit transaction saved! 💰' : 'Expense saved from SMS! ✅', 'success');
         const smsResultEl = document.getElementById('sms-result');
         smsResultEl.classList.remove('visible');
@@ -945,6 +1075,10 @@ async function addSMSAsExpense() {
         refreshAiAnalytics();
     } catch (err) {
         toast('Failed to save SMS expense: ' + err.message, 'error');
+    } finally {
+        savingSmsExpense = false;
+        if (saveBtn) { saveBtn.disabled = false; saveBtn.textContent = 'Confirm & Save'; }
+        if (editBtn) editBtn.disabled = false;
     }
 }
 

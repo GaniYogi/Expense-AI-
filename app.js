@@ -202,23 +202,185 @@ function validateProductionConfig() {
     }
 }
 
+const DEFAULT_AI_WAKEUP_TIMEOUT_MS = 75000;
+const DEFAULT_AI_ATTEMPT_TIMEOUT_MS = 15000;
+const DEFAULT_AI_RETRY_DELAYS_MS = [2000, 4000, 6000, 8000, 10000];
+const RETRYABLE_AI_STATUSES = new Set([408, 429, 502, 503, 504]);
+const RETRYABLE_AI_ERROR_CODES = new Set([
+    'ECONNREFUSED',
+    'ECONNRESET',
+    'ETIMEDOUT',
+    'ENOTFOUND',
+    'EAI_AGAIN',
+    'EPIPE',
+    'UND_ERR_CONNECT_TIMEOUT',
+    'UND_ERR_HEADERS_TIMEOUT',
+    'UND_ERR_BODY_TIMEOUT',
+    'UND_ERR_SOCKET'
+]);
+
+const aiServiceState = {
+    status: 'unknown',
+    wakingCount: 0,
+    lastReadyAt: null,
+    lastErrorAt: null
+};
+
+const expenseIdempotencyCache = new Map();
+const EXPENSE_IDEMPOTENCY_TTL_MS = 10 * 60 * 1000;
+
+function pruneIdempotencyCache(now = Date.now()) {
+    if (expenseIdempotencyCache.size < 2000) return;
+    for (const [key, entry] of expenseIdempotencyCache) {
+        if (entry.status !== 'pending' && now >= entry.expiresAt) {
+            expenseIdempotencyCache.delete(key);
+        }
+    }
+}
+
 function aiServiceHeaders() {
     const token = process.env.AI_SERVICE_TOKEN;
     return token ? { 'X-AI-Service-Token': token } : {};
 }
 
-async function fetchAiService(url, payload, timeoutMs = 6000) {
-    const controller = new AbortController();
-    const timeoutId = setTimeout(() => controller.abort(), timeoutMs);
-    try {
-        return await fetch(url, {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json', ...aiServiceHeaders() },
-            body: JSON.stringify(payload),
-            signal: controller.signal
+function getAiWakeupTimeoutMs() {
+    const raw = Number(process.env.AI_WAKEUP_TIMEOUT_MS);
+    return Number.isFinite(raw) && raw >= 100 ? raw : DEFAULT_AI_WAKEUP_TIMEOUT_MS;
+}
+
+function getAiAttemptTimeoutMs() {
+    const raw = Number(process.env.AI_ATTEMPT_TIMEOUT_MS);
+    return Number.isFinite(raw) && raw >= 50 ? raw : DEFAULT_AI_ATTEMPT_TIMEOUT_MS;
+}
+
+function getAiRetryDelayMs(attempt, options = {}) {
+    if (Array.isArray(options.retryDelaysMs) && options.retryDelaysMs.length > 0) {
+        return options.retryDelaysMs[Math.min(attempt, options.retryDelaysMs.length - 1)];
+    }
+    if (process.env.AI_RETRY_DELAY_MS !== undefined && process.env.AI_RETRY_DELAY_MS !== '') {
+        const raw = Number(process.env.AI_RETRY_DELAY_MS);
+        if (Number.isFinite(raw) && raw >= 0) return raw;
+    }
+    return DEFAULT_AI_RETRY_DELAYS_MS[Math.min(attempt, DEFAULT_AI_RETRY_DELAYS_MS.length - 1)];
+}
+
+function isRetryableAiError(err) {
+    if (!err) return false;
+    if (err.name === 'AbortError' || err.name === 'TimeoutError') return true;
+    const code = err.code || (err.cause && err.cause.code);
+    if (code && RETRYABLE_AI_ERROR_CODES.has(code)) return true;
+    return err instanceof TypeError;
+}
+
+function sleepMs(ms) {
+    return new Promise(resolve => setTimeout(resolve, ms));
+}
+
+function sendAiErrorResponse(res, upstreamStatus, errData, invalidMsg, unavailableMsg) {
+    if (upstreamStatus === 401 || upstreamStatus === 403) {
+        return res.status(502).json({
+            error: '⚠️ AI service authentication or configuration error. Please check service credentials.'
         });
+    }
+    if (upstreamStatus === 400 || upstreamStatus === 422) {
+        return res.status(400).json({
+            error: (errData && errData.detail) || invalidMsg
+        });
+    }
+    if (RETRYABLE_AI_STATUSES.has(upstreamStatus)) {
+        return res.status(503).json({ error: unavailableMsg });
+    }
+    return res.status(aiErrorStatus(upstreamStatus)).json({
+        error: '⚠️ AI service is temporarily unavailable.'
+    });
+}
+
+async function fetchAiService(url, payload, options = {}) {
+    const totalTimeoutMs = options.totalTimeoutMs ?? getAiWakeupTimeoutMs();
+    const attemptTimeoutMs = options.attemptTimeoutMs ?? getAiAttemptTimeoutMs();
+    const maxAttempts = options.maxAttempts ?? (Number(process.env.AI_MAX_ATTEMPTS) || 10);
+    const deadlineAt = options.deadlineAt ?? (Date.now() + totalTimeoutMs);
+
+    let lastError = null;
+    let lastResponse = null;
+    let markedWaking = false;
+
+    const markWaking = () => {
+        if (!markedWaking) {
+            markedWaking = true;
+            aiServiceState.wakingCount += 1;
+            aiServiceState.status = 'waking';
+        }
+    };
+
+    try {
+        for (let attempt = 0; attempt < maxAttempts; attempt++) {
+            const remainingMs = deadlineAt - Date.now();
+            if (remainingMs <= 0) break;
+
+            if (attempt > 0) markWaking();
+
+            const controller = new AbortController();
+            const perAttempt = Math.max(50, Math.min(attemptTimeoutMs, remainingMs));
+            const timeoutId = setTimeout(() => controller.abort(), perAttempt);
+
+            try {
+                const response = await fetch(url, {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json', ...aiServiceHeaders() },
+                    body: JSON.stringify(payload),
+                    signal: controller.signal
+                });
+
+                if (response.ok) {
+                    aiServiceState.status = 'ready';
+                    aiServiceState.lastReadyAt = Date.now();
+                    return response;
+                }
+
+                if (!RETRYABLE_AI_STATUSES.has(response.status)) {
+                    if (response.status === 401 || response.status === 403) {
+                        aiServiceState.status = 'unavailable';
+                        aiServiceState.lastErrorAt = Date.now();
+                    }
+                    return response;
+                }
+
+                lastResponse = response;
+                if (response.body && typeof response.body.cancel === 'function') {
+                    await response.body.cancel().catch(() => {});
+                }
+                markWaking();
+            } catch (err) {
+                if (!isRetryableAiError(err)) {
+                    throw err;
+                }
+                lastError = err;
+                markWaking();
+            } finally {
+                clearTimeout(timeoutId);
+            }
+
+            const msLeft = deadlineAt - Date.now();
+            if (attempt + 1 >= maxAttempts || msLeft <= 100) break;
+
+            const delayMs = Math.min(getAiRetryDelayMs(attempt, options), Math.max(0, msLeft - 50));
+            if (delayMs > 0) {
+                await sleepMs(delayMs);
+            }
+        }
+
+        aiServiceState.status = 'unavailable';
+        aiServiceState.lastErrorAt = Date.now();
+        if (lastResponse) return lastResponse;
+        throw lastError || Object.assign(new Error('AI service timed out while waking up.'), { name: 'TimeoutError' });
     } finally {
-        clearTimeout(timeoutId);
+        if (markedWaking) {
+            aiServiceState.wakingCount = Math.max(0, aiServiceState.wakingCount - 1);
+            if (aiServiceState.wakingCount === 0 && aiServiceState.status === 'waking') {
+                aiServiceState.status = 'unknown';
+            }
+        }
     }
 }
 
@@ -409,6 +571,16 @@ app.get('/api/session', auth, (req, res) => {
 
 // ── Add expense ───────────────────────────────────────────────────────────────
 app.post('/api/expenses', auth, async (req, res) => {
+    const rawIdempotencyKey = req.get('idempotency-key');
+    let cacheKey = null;
+    if (rawIdempotencyKey !== undefined) {
+        const trimmedKey = rawIdempotencyKey.trim();
+        if (!trimmedKey || trimmedKey.length > 128) {
+            return res.status(400).json({ error: 'Invalid Idempotency-Key header.' });
+        }
+        cacheKey = `${req.user.id}:${trimmedKey}`;
+    }
+
     try {
         const { category, amount, description, merchant, aiCategorized, aiConfidence, date, transactionType } = req.body;
         const parsedAmount = parseAmount(amount);
@@ -432,25 +604,67 @@ app.post('/api/expenses', auth, async (req, res) => {
             return res.status(400).json({ error: 'One or more expense fields are invalid.' });
         }
 
+        if (cacheKey) {
+            pruneIdempotencyCache();
+            const existing = expenseIdempotencyCache.get(cacheKey);
+            if (existing) {
+                if (existing.status === 'pending') {
+                    const settled = await existing.promise;
+                    return res.status(201).json(settled);
+                }
+                if (Date.now() < existing.expiresAt) {
+                    return res.status(201).json(existing.body);
+                }
+                expenseIdempotencyCache.delete(cacheKey);
+            }
+        }
+
         const safeDescription = description ? description.trim() : '';
         const safeMerchant = merchant ? merchant.trim() : '';
         const safeCategory = category ? category.trim() : 'Other';
 
-        const user = await User.findById(req.user.id);
-        if (!user) return res.status(404).json({ error: 'User not found' });
+        const persistExpense = async () => {
+            const user = await User.findById(req.user.id);
+            if (!user) return null;
 
-        user.expenses.push({
-            category:        safeCategory || 'Other',
-            amount:          parsedAmount,
-            merchant:        safeMerchant,
-            description:     safeDescription,
-            transactionType: type,
-            aiCategorized:   aiCategorized || false,
-            aiConfidence:    aiConfidence === undefined ? 0 : Number(aiConfidence),
-            date:            hasDate ? new Date(date) : new Date()
-        });
-        await user.save();
-        const added = user.expenses[user.expenses.length - 1];
+            user.expenses.push({
+                category:        safeCategory || 'Other',
+                amount:          parsedAmount,
+                merchant:        safeMerchant,
+                description:     safeDescription,
+                transactionType: type,
+                aiCategorized:   aiCategorized || false,
+                aiConfidence:    aiConfidence === undefined ? 0 : Number(aiConfidence),
+                date:            hasDate ? new Date(date) : new Date()
+            });
+            await user.save();
+            return user.expenses[user.expenses.length - 1];
+        };
+
+        let added;
+        if (cacheKey) {
+            const pendingPromise = persistExpense();
+            expenseIdempotencyCache.set(cacheKey, { status: 'pending', promise: pendingPromise, expiresAt: Date.now() + EXPENSE_IDEMPOTENCY_TTL_MS });
+            try {
+                added = await pendingPromise;
+                if (!added) {
+                    expenseIdempotencyCache.delete(cacheKey);
+                    return res.status(404).json({ error: 'User not found' });
+                }
+                expenseIdempotencyCache.set(cacheKey, {
+                    status: 'done',
+                    body: added.toObject ? added.toObject() : added,
+                    expiresAt: Date.now() + EXPENSE_IDEMPOTENCY_TTL_MS
+                });
+            } catch (err) {
+                expenseIdempotencyCache.delete(cacheKey);
+                throw err;
+            }
+        } else {
+            added = await persistExpense();
+            if (!added) return res.status(404).json({ error: 'User not found' });
+        }
+
         res.status(201).json(added);
     } catch (err) {
         res.status(500).json({ error: 'An error occurred while adding the expense.' });
@@ -656,6 +870,15 @@ app.post('/api/budget', auth, async (req, res) => {
     }
 });
 
+// ── AI Status ─────────────────────────────────────────────────────────────────
+app.get('/api/ai/status', auth, (req, res) => {
+    res.json({
+        status: aiServiceState.status,
+        ready: aiServiceState.status === 'ready',
+        waking: aiServiceState.wakingCount > 0
+    });
+});
+
 // ── AI SMS Parse ──────────────────────────────────────────────────────────────
 app.post('/api/parse-sms', auth, aiRateLimit, async (req, res) => {
     const sms = req.body.sms || req.body.message;
@@ -668,24 +891,17 @@ app.post('/api/parse-sms', auth, aiRateLimit, async (req, res) => {
 
     try {
         const aiSmsUrl = resolveAiUrl('AI_SMS_URL', '/parse-sms');
-        const controller = new AbortController();
-        const timeoutId = setTimeout(() => controller.abort(), 5000);
-
-        const response = await fetch(aiSmsUrl, {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json', ...aiServiceHeaders() },
-            body: JSON.stringify({ sms: sms.trim() }),
-            signal: controller.signal
-        });
-        clearTimeout(timeoutId);
+        const response = await fetchAiService(aiSmsUrl, { sms: sms.trim() });
 
         if (!response.ok) {
             const errData = await response.json().catch(() => ({}));
-            return res.status(aiErrorStatus(response.status)).json({
-                error: response.status >= 400 && response.status < 500 && response.status !== 401 && response.status !== 403
-                    ? (errData.detail || '⚠️ Could not detect a valid transaction. Please check the SMS.')
-                    : '⚠️ AI service is temporarily unavailable.'
-            });
+            return sendAiErrorResponse(
+                res,
+                response.status,
+                errData,
+                '⚠️ Could not detect a valid transaction. Please check the SMS.',
+                '⚠️ AI service could not wake up in time. Please wait a few seconds and try analyzing the SMS again.'
+            );
         }
 
         const data = await response.json();
@@ -718,7 +934,7 @@ app.post('/api/parse-sms', auth, aiRateLimit, async (req, res) => {
     } catch (err) {
         console.error('AI SMS Parse Error:', err.name || 'RequestError');
         return res.status(503).json({
-            error: '⚠️ AI service unavailable. Please make sure the Python AI service is running.'
+            error: '⚠️ AI service did not become available in time while waking up. Please try again in a few seconds.'
         });
     }
 });
@@ -732,24 +948,17 @@ app.post('/api/ai/categorize-expense', auth, aiRateLimit, async (req, res) => {
 
     try {
         const aiServiceUrl = resolveAiUrl('AI_SERVICE_URL', '/predict');
-        const controller = new AbortController();
-        const timeoutId = setTimeout(() => controller.abort(), 5000);
-
-        const response = await fetch(aiServiceUrl, {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json', ...aiServiceHeaders() },
-            body: JSON.stringify({ text: input.trim() }),
-            signal: controller.signal
-        });
-        clearTimeout(timeoutId);
+        const response = await fetchAiService(aiServiceUrl, { text: input.trim() });
 
         if (!response.ok) {
             const errData = await response.json().catch(() => ({}));
-            return res.status(aiErrorStatus(response.status)).json({
-                error: response.status >= 400 && response.status < 500 && response.status !== 401 && response.status !== 403
-                    ? (errData.detail || 'AI service prediction failed.')
-                    : 'AI service prediction is currently unavailable.'
-            });
+            return sendAiErrorResponse(
+                res,
+                response.status,
+                errData,
+                'AI service prediction failed.',
+                '⚠️ AI service could not wake up in time. Please try again shortly.'
+            );
         }
 
         const data = await response.json();
@@ -762,7 +971,7 @@ app.post('/api/ai/categorize-expense', auth, aiRateLimit, async (req, res) => {
     } catch (err) {
         console.error('AI Service connection error:', err.name || 'RequestError');
         return res.status(503).json({
-            error: '⚠️ AI service is unavailable. Please make sure the Python AI service is running on port 8000.'
+            error: '⚠️ AI service did not become available in time while waking up. Please try again in a few seconds.'
         });
     }
 });
@@ -794,24 +1003,17 @@ app.get('/api/ai/anomalies', auth, aiRateLimit, async (req, res) => {
         }));
 
         const aiAnomalyUrl = resolveAiUrl('AI_ANOMALY_URL', '/detect-anomalies');
-        const controller = new AbortController();
-        const timeoutId = setTimeout(() => controller.abort(), 6000);
-
-        const response = await fetch(aiAnomalyUrl, {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json', ...aiServiceHeaders() },
-            body: JSON.stringify({ expenses: formattedExpenses }),
-            signal: controller.signal
-        });
-        clearTimeout(timeoutId);
+        const response = await fetchAiService(aiAnomalyUrl, { expenses: formattedExpenses });
 
         if (!response.ok) {
             const errData = await response.json().catch(() => ({}));
-            return res.status(aiErrorStatus(response.status)).json({
-                error: response.status >= 400 && response.status < 500 && response.status !== 401 && response.status !== 403
-                    ? (errData.detail || '⚠️ AI spending analysis is currently unavailable.')
-                    : '⚠️ AI spending analysis is currently unavailable.'
-            });
+            return sendAiErrorResponse(
+                res,
+                response.status,
+                errData,
+                '⚠️ AI spending analysis is currently unavailable.',
+                '⚠️ AI spending analysis could not connect while the AI service was waking up. Refresh in a moment to retry.'
+            );
         }
 
         const data = await response.json();
@@ -819,7 +1021,7 @@ app.get('/api/ai/anomalies', auth, aiRateLimit, async (req, res) => {
     } catch (err) {
         console.error('AI Anomaly Detection Error:', err.name || 'RequestError');
         return res.status(503).json({
-            error: '⚠️ AI spending analysis is currently unavailable. Please make sure the Python AI service is running.'
+            error: '⚠️ AI spending analysis could not reach the AI service while waking up. Refresh in a moment to retry.'
         });
     }
 });
@@ -872,27 +1074,20 @@ app.get('/api/ai/spending-forecast', auth, aiRateLimit, async (req, res) => {
         });
 
         const aiForecastUrl = resolveAiUrl('AI_FORECAST_URL', '/predict-spending');
-        const controller = new AbortController();
-        const timeoutId = setTimeout(() => controller.abort(), 6000);
-
-        const response = await fetch(aiForecastUrl, {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json', ...aiServiceHeaders() },
-            body: JSON.stringify({
-                monthly_spending: monthlySpending,
-                category_monthly: categoryMonthly
-            }),
-            signal: controller.signal
+        const response = await fetchAiService(aiForecastUrl, {
+            monthly_spending: monthlySpending,
+            category_monthly: categoryMonthly
         });
-        clearTimeout(timeoutId);
 
         if (!response.ok) {
             const errData = await response.json().catch(() => ({}));
-            return res.status(aiErrorStatus(response.status)).json({
-                error: response.status >= 400 && response.status < 500 && response.status !== 401 && response.status !== 403
-                    ? (errData.detail || '⚠️ AI spending forecast is currently unavailable.')
-                    : '⚠️ AI spending forecast is currently unavailable.'
-            });
+            return sendAiErrorResponse(
+                res,
+                response.status,
+                errData,
+                '⚠️ AI spending forecast is currently unavailable.',
+                '⚠️ AI spending forecast could not connect while the AI service was waking up. Refresh in a moment to retry.'
+            );
         }
 
         const data = await response.json();
@@ -900,7 +1095,7 @@ app.get('/api/ai/spending-forecast', auth, aiRateLimit, async (req, res) => {
     } catch (err) {
         console.error('AI Spending Forecast Error:', err.name || 'RequestError');
         return res.status(503).json({
-            error: '⚠️ AI spending forecast is currently unavailable. Please make sure the Python AI service is running.'
+            error: '⚠️ AI spending forecast could not reach the AI service while waking up. Refresh in a moment to retry.'
         });
     }
 });
@@ -956,6 +1151,8 @@ app.get('/api/ai/insights', auth, aiRateLimit, async (req, res) => {
             return { category: cat, current: curr, average: Math.round(avg) };
         });
 
+        const deadlineAt = Date.now() + getAiWakeupTimeoutMs();
+
         // 1. Fetch Phase 3 Anomalies
         let anomalies = [];
         try {
@@ -969,7 +1166,10 @@ app.get('/api/ai/insights', auth, aiRateLimit, async (req, res) => {
                     description: e.description || ''
                 }));
                 const aiAnomalyUrl = resolveAiUrl('AI_ANOMALY_URL', '/detect-anomalies');
-                const anomalyResp = await fetchAiService(aiAnomalyUrl, { expenses: formattedExps });
+                const anomalyResp = await fetchAiService(aiAnomalyUrl, { expenses: formattedExps }, { deadlineAt });
+                if (anomalyResp.status === 401 || anomalyResp.status === 403) {
+                    return sendAiErrorResponse(res, anomalyResp.status, {}, '', '');
+                }
                 if (anomalyResp.ok) {
                     const anomalyData = await anomalyResp.json();
                     anomalies = anomalyData.anomalies || [];
@@ -994,7 +1194,10 @@ app.get('/api/ai/insights', auth, aiRateLimit, async (req, res) => {
                 const forecastResp = await fetchAiService(aiForecastUrl, {
                     monthly_spending: monthlySpending,
                     category_monthly: categoryMonthly
-                });
+                }, { deadlineAt });
+                if (forecastResp.status === 401 || forecastResp.status === 403) {
+                    return sendAiErrorResponse(res, forecastResp.status, {}, '', '');
+                }
                 if (forecastResp.ok) {
                     forecast = await forecastResp.json();
                 }
@@ -1005,29 +1208,22 @@ app.get('/api/ai/insights', auth, aiRateLimit, async (req, res) => {
 
         // 3. Call Phase 5 Insight Engine
         const aiInsightUrl = resolveAiUrl('AI_INSIGHT_URL', '/generate-insights');
-        const controller = new AbortController();
-        const timeoutId = setTimeout(() => controller.abort(), 6000);
-
-        const response = await fetch(aiInsightUrl, {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json', ...aiServiceHeaders() },
-            body: JSON.stringify({
-                monthlySummary: { current: currentMonthlyTotal, average: Math.round(avgMonthlyTotal) },
-                categorySummary: categorySummary.slice(0, 100),
-                anomalies: anomalies.slice(0, 10),
-                forecast
-            }),
-            signal: controller.signal
-        });
-        clearTimeout(timeoutId);
+        const response = await fetchAiService(aiInsightUrl, {
+            monthlySummary: { current: currentMonthlyTotal, average: Math.round(avgMonthlyTotal) },
+            categorySummary: categorySummary.slice(0, 100),
+            anomalies: anomalies.slice(0, 10),
+            forecast
+        }, { deadlineAt });
 
         if (!response.ok) {
             const errData = await response.json().catch(() => ({}));
-            return res.status(aiErrorStatus(response.status)).json({
-                error: response.status >= 400 && response.status < 500 && response.status !== 401 && response.status !== 403
-                    ? (errData.detail || '⚠️ AI financial insights are currently unavailable.')
-                    : '⚠️ AI financial insights are currently unavailable.'
-            });
+            return sendAiErrorResponse(
+                res,
+                response.status,
+                errData,
+                '⚠️ AI financial insights are currently unavailable.',
+                '⚠️ AI financial insights could not connect while the AI service was waking up. Refresh in a moment to retry.'
+            );
         }
 
         const data = await response.json();
@@ -1035,7 +1231,7 @@ app.get('/api/ai/insights', auth, aiRateLimit, async (req, res) => {
     } catch (err) {
         console.error('AI Insights Error:', err.name || 'RequestError');
         return res.status(503).json({
-            error: '⚠️ AI financial insights are currently unavailable. Please make sure the Python AI service is running.'
+            error: '⚠️ AI financial insights could not reach the AI service while waking up. Refresh in a moment to retry.'
         });
     }
 });
@@ -1051,7 +1247,7 @@ app.post('/api/ai-categorize', auth, aiRateLimit, async (req, res) => {
     // Forward to ML service if available
     try {
         const aiServiceUrl = resolveAiUrl('AI_SERVICE_URL', '/predict');
-        const r = await fetchAiService(aiServiceUrl, { text: cleanDescription });
+        const r = await fetchAiService(aiServiceUrl, { text: cleanDescription }, { totalTimeoutMs: 5000, maxAttempts: 1 });
         if (r.ok) {
             const data = await r.json();
             return res.json({
@@ -1176,3 +1372,4 @@ module.exports = app;
 module.exports.User = User;
 module.exports.start = start;
 module.exports.validateProductionConfig = validateProductionConfig;
+module.exports.fetchAiService = fetchAiService;

@@ -153,6 +153,13 @@ async function main() {
 
         auditServer = await startNode(nodePortAudit);
         await runScript('test/test_audit_regressions.js', { ...baseTestEnv, TEST_SERVER_URL: `http://127.0.0.1:${nodePortAudit}` });
+        await stopProcess(auditServer);
+        auditServer = null;
+
+        await runScript('test/test_ai_coldstart.js', {
+            ...process.env,
+            MONGODB_URI: `mongodb://127.0.0.1:${mongoPort}/expenseTrackerColdStartTest`
+        });
 
         console.log('\nALL TEST SUITES COMPLETED SUCCESSFULLY.');
     } finally {
