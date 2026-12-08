@@ -79,6 +79,129 @@ function aiErrorStatus(upstreamStatus) {
     return upstreamStatus;
 }
 
+function isPlaceholderValue(value) {
+    const trimmed = (value || '').trim();
+    const lower = trimmed.toLowerCase();
+    return !trimmed ||
+        lower.startsWith('your_') ||
+        lower.startsWith('replace_with_') ||
+        lower.startsWith('changeme') ||
+        lower.includes('placeholder') ||
+        lower.includes('<user>') ||
+        lower.includes('<pass') ||
+        lower.includes('<cluster>');
+}
+
+function parseHttpUrl(value) {
+    try {
+        const parsed = new URL((value || '').trim());
+        if (parsed.protocol === 'http:' || parsed.protocol === 'https:') return parsed;
+        return null;
+    } catch (_) {
+        return null;
+    }
+}
+
+function resolveAiUrl(envName, defaultPath) {
+    const explicit = (process.env[envName] || '').trim();
+    if (explicit) return explicit;
+    const baseUrl = (process.env.AI_SERVICE_URL || '').trim();
+    if (baseUrl && envName !== 'AI_SERVICE_URL') {
+        try {
+            return new URL(defaultPath, baseUrl).toString();
+        } catch (_) {}
+    }
+    return `http://127.0.0.1:8000${defaultPath}`;
+}
+
+function createStartupError(message) {
+    const err = new Error(message);
+    err.isSafeStartupError = true;
+    return err;
+}
+
+function validateProductionConfig() {
+    const isProduction = process.env.NODE_ENV === 'production';
+    const jwtSecret = (process.env.JWT_SECRET || '').trim();
+    const geminiToggle = (process.env.ENABLE_GEMINI ?? process.env.GEMINI_ENABLED ?? '').trim().toLowerCase();
+    const geminiKey = (process.env.GEMINI_API_KEY || '').trim();
+
+    if (geminiToggle === 'true' && (isPlaceholderValue(geminiKey) || geminiKey.length < 20)) {
+        throw createStartupError('GEMINI_API_KEY must be configured with a valid non-placeholder key when Gemini is enabled.');
+    }
+
+    if (!isProduction) {
+        if (!jwtSecret || jwtSecret.startsWith('your_') || jwtSecret.length < 16) {
+            console.warn('WARNING: JWT_SECRET is missing, short, or using a placeholder value.');
+        }
+        return;
+    }
+
+    const errors = [];
+
+    if (isPlaceholderValue(jwtSecret) || jwtSecret.length < 32) {
+        errors.push('JWT_SECRET must be configured with at least 32 non-placeholder characters in production.');
+    }
+
+    const mongoUri = (process.env.MONGODB_URI || '').trim();
+    if (isPlaceholderValue(mongoUri) || !/^mongodb(\+srv)?:\/\//i.test(mongoUri)) {
+        errors.push('MONGODB_URI must be configured with a valid mongodb:// or mongodb+srv:// URI in production.');
+    } else if (process.env.ALLOW_LOCAL_DB !== 'true' && /^mongodb:\/\/(?:localhost|127\.0\.0\.1|\[::1\])(?::\d+)?(?:\/|$)/i.test(mongoUri)) {
+        errors.push('MONGODB_URI must point to a remote/production MongoDB host in production (or set ALLOW_LOCAL_DB=true).');
+    }
+
+    const aiToken = (process.env.AI_SERVICE_TOKEN || '').trim();
+    if (isPlaceholderValue(aiToken) || aiToken.length < 16) {
+        errors.push('AI_SERVICE_TOKEN must be configured with at least 16 non-placeholder characters in production.');
+    }
+
+    const allowInsecureHttp = process.env.ALLOW_INSECURE_HTTP === 'true';
+    const origins = (process.env.CORS_ORIGIN || '').split(',').map(origin => origin.trim()).filter(Boolean);
+    if (origins.length === 0) {
+        errors.push('CORS_ORIGIN must be configured with at least one allowed origin in production.');
+    } else {
+        for (const origin of origins) {
+            const parsedOrigin = parseHttpUrl(origin);
+            if (!parsedOrigin || parsedOrigin.origin !== origin) {
+                errors.push('CORS_ORIGIN entries must be exact origin URLs (no paths or wildcards) in production.');
+                break;
+            }
+            if (!allowInsecureHttp && parsedOrigin.protocol !== 'https:') {
+                errors.push('CORS_ORIGIN must use https:// origins in production (or set ALLOW_INSECURE_HTTP=true).');
+                break;
+            }
+        }
+    }
+
+    if (process.env.TRUST_PROXY !== undefined) {
+        const rawTrust = process.env.TRUST_PROXY.trim().toLowerCase();
+        if (!rawTrust) {
+            errors.push('TRUST_PROXY must not be blank when set in production.');
+        } else if ((rawTrust === 'false' || rawTrust === '0') && !allowInsecureHttp && process.env.DIRECT_HTTPS !== 'true') {
+            errors.push('TRUST_PROXY must be enabled behind an HTTPS reverse proxy in production (or set DIRECT_HTTPS=true).');
+        }
+    }
+
+    const aiServiceUrl = (process.env.AI_SERVICE_URL || '').trim();
+    if (isPlaceholderValue(aiServiceUrl) || !parseHttpUrl(aiServiceUrl)) {
+        errors.push('AI_SERVICE_URL must be configured with a valid http:// or https:// URL in production.');
+    }
+    for (const urlVar of ['AI_SMS_URL', 'AI_ANOMALY_URL', 'AI_FORECAST_URL', 'AI_INSIGHT_URL']) {
+        const val = (process.env[urlVar] || '').trim();
+        if (val && (isPlaceholderValue(val) || !parseHttpUrl(val))) {
+            errors.push(`${urlVar} must be a valid non-placeholder http:// or https:// URL when set in production.`);
+        }
+    }
+
+    if (geminiToggle !== 'false' && geminiKey && isPlaceholderValue(geminiKey)) {
+        errors.push('GEMINI_API_KEY must be replaced with a real key or removed when not using Gemini in production.');
+    }
+
+    if (errors.length > 0) {
+        throw createStartupError(errors.join(' '));
+    }
+}
+
 function aiServiceHeaders() {
     const token = process.env.AI_SERVICE_TOKEN;
     return token ? { 'X-AI-Service-Token': token } : {};
@@ -544,7 +667,7 @@ app.post('/api/parse-sms', auth, aiRateLimit, async (req, res) => {
     }
 
     try {
-        const aiSmsUrl = process.env.AI_SMS_URL || 'http://127.0.0.1:8000/parse-sms';
+        const aiSmsUrl = resolveAiUrl('AI_SMS_URL', '/parse-sms');
         const controller = new AbortController();
         const timeoutId = setTimeout(() => controller.abort(), 5000);
 
@@ -608,7 +731,7 @@ app.post('/api/ai/categorize-expense', auth, aiRateLimit, async (req, res) => {
     }
 
     try {
-        const aiServiceUrl = process.env.AI_SERVICE_URL || 'http://127.0.0.1:8000/predict';
+        const aiServiceUrl = resolveAiUrl('AI_SERVICE_URL', '/predict');
         const controller = new AbortController();
         const timeoutId = setTimeout(() => controller.abort(), 5000);
 
@@ -670,7 +793,7 @@ app.get('/api/ai/anomalies', auth, aiRateLimit, async (req, res) => {
             description: e.description || ''
         }));
 
-        const aiAnomalyUrl = process.env.AI_ANOMALY_URL || 'http://127.0.0.1:8000/detect-anomalies';
+        const aiAnomalyUrl = resolveAiUrl('AI_ANOMALY_URL', '/detect-anomalies');
         const controller = new AbortController();
         const timeoutId = setTimeout(() => controller.abort(), 6000);
 
@@ -748,7 +871,7 @@ app.get('/api/ai/spending-forecast', auth, aiRateLimit, async (req, res) => {
             categoryMonthly[cat] = Object.entries(months).map(([month, amount]) => ({ month, amount }));
         });
 
-        const aiForecastUrl = process.env.AI_FORECAST_URL || 'http://127.0.0.1:8000/predict-spending';
+        const aiForecastUrl = resolveAiUrl('AI_FORECAST_URL', '/predict-spending');
         const controller = new AbortController();
         const timeoutId = setTimeout(() => controller.abort(), 6000);
 
@@ -845,7 +968,7 @@ app.get('/api/ai/insights', auth, aiRateLimit, async (req, res) => {
                     date: e.date ? new Date(e.date).toISOString().split('T')[0] : new Date().toISOString().split('T')[0],
                     description: e.description || ''
                 }));
-                const aiAnomalyUrl = process.env.AI_ANOMALY_URL || 'http://127.0.0.1:8000/detect-anomalies';
+                const aiAnomalyUrl = resolveAiUrl('AI_ANOMALY_URL', '/detect-anomalies');
                 const anomalyResp = await fetchAiService(aiAnomalyUrl, { expenses: formattedExps });
                 if (anomalyResp.ok) {
                     const anomalyData = await anomalyResp.json();
@@ -867,7 +990,7 @@ app.get('/api/ai/insights', auth, aiRateLimit, async (req, res) => {
                     categoryMonthly[cat] = Object.entries(months).map(([month, amount]) => ({ month, amount }));
                 });
 
-                const aiForecastUrl = process.env.AI_FORECAST_URL || 'http://127.0.0.1:8000/predict-spending';
+                const aiForecastUrl = resolveAiUrl('AI_FORECAST_URL', '/predict-spending');
                 const forecastResp = await fetchAiService(aiForecastUrl, {
                     monthly_spending: monthlySpending,
                     category_monthly: categoryMonthly
@@ -881,7 +1004,7 @@ app.get('/api/ai/insights', auth, aiRateLimit, async (req, res) => {
         }
 
         // 3. Call Phase 5 Insight Engine
-        const aiInsightUrl = process.env.AI_INSIGHT_URL || 'http://127.0.0.1:8000/generate-insights';
+        const aiInsightUrl = resolveAiUrl('AI_INSIGHT_URL', '/generate-insights');
         const controller = new AbortController();
         const timeoutId = setTimeout(() => controller.abort(), 6000);
 
@@ -927,7 +1050,7 @@ app.post('/api/ai-categorize', auth, aiRateLimit, async (req, res) => {
 
     // Forward to ML service if available
     try {
-        const aiServiceUrl = process.env.AI_SERVICE_URL || 'http://127.0.0.1:8000/predict';
+        const aiServiceUrl = resolveAiUrl('AI_SERVICE_URL', '/predict');
         const r = await fetchAiService(aiServiceUrl, { text: cleanDescription });
         if (r.ok) {
             const data = await r.json();
@@ -1009,25 +1132,20 @@ app.use((err, req, res, next) => {
 
 // ── Start server ──────────────────────────────────────────────────────────────
 async function start() {
-    const jwtSecret = (process.env.JWT_SECRET || '').trim();
-    if (!jwtSecret || jwtSecret.startsWith('your_') || jwtSecret.length < 16) {
-        if (process.env.NODE_ENV === 'production') {
-            throw new Error('JWT_SECRET must be configured with at least 16 characters in production.');
-        }
-        console.warn('WARNING: JWT_SECRET is missing, short, or using a placeholder value.');
-    }
+    validateProductionConfig();
 
     const mongoUri = process.env.MONGODB_URI || 'mongodb://localhost:27017/expenseTracker';
     try {
         await mongoose.connect(mongoUri);
     } catch (err) {
         console.error('MongoDB connection failed:', err.name || 'DatabaseError');
+        if (err && typeof err === 'object') err._startupLogged = true;
         throw err;
     }
 
     const port = Number(process.env.PORT || 3000);
     if (!Number.isInteger(port) || port < 1 || port > 65535) {
-        throw new Error('PORT must be an integer between 1 and 65535.');
+        throw createStartupError('PORT must be an integer between 1 and 65535.');
     }
 
     return app.listen(port, () => {
@@ -1044,9 +1162,17 @@ if (require.main === module) {
         };
         process.on('SIGINT', shutdown);
         process.on('SIGTERM', shutdown);
-    }).catch(() => { process.exitCode = 1; });
+    }).catch(err => {
+        if (err && err.isSafeStartupError) {
+            console.error('Server startup configuration error:', err.message);
+        } else if (!err || !err._startupLogged) {
+            console.error('Server startup failed:', (err && err.name) || 'StartupError');
+        }
+        process.exitCode = 1;
+    });
 }
 
 module.exports = app;
 module.exports.User = User;
 module.exports.start = start;
+module.exports.validateProductionConfig = validateProductionConfig;

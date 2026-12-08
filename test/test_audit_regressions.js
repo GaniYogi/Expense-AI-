@@ -1,5 +1,8 @@
 const assert = require('assert');
+const { spawnSync } = require('child_process');
+const fs = require('fs');
 const http = require('http');
+const path = require('path');
 const jwt = require('jsonwebtoken');
 
 const SERVER_URL = process.env.TEST_SERVER_URL || 'http://localhost:3000';
@@ -193,6 +196,59 @@ async function run() {
     assert.strictEqual(dmartSms.status, 200);
     assert.strictEqual(dmartSms.body.merchant, 'D-Mart');
 
+    const creditLimitCases = [
+        {
+            sms: 'Rs. 500 debited from your Credit Card xx1234 at Swiggy on 13-Aug-2026. Avl Credit Limit: Rs. 45000.',
+            expectedType: 'debit',
+            expectedAmount: 500,
+            expectedMerchant: 'Swiggy'
+        },
+        {
+            sms: 'INR 1,200 spent via HDFC Credit Card. Available credit limit Rs 50,000.',
+            expectedType: 'debit',
+            expectedAmount: 1200
+        },
+        {
+            sms: 'Paid Rs 850 using Credit Card. Credit limit remaining: Rs 24,150.',
+            expectedType: 'debit',
+            expectedAmount: 850
+        },
+        {
+            sms: 'Refund of Rs 450 credited to Credit Card xx1234. Avl Credit Limit: Rs. 45,450.',
+            expectedType: 'credit',
+            expectedAmount: 450
+        },
+        {
+            sms: 'Rs. 2,000 withdrawn at ATM from Debit Card xx9999 on 13-Aug-2026.',
+            expectedType: 'debit',
+            expectedAmount: 2000
+        },
+        {
+            sms: 'Paid Rs 320 via UPI to Swiggy on 13-Aug-2026.',
+            expectedType: 'debit',
+            expectedAmount: 320,
+            expectedMerchant: 'Swiggy'
+        },
+        {
+            sms: 'Salary of Rs 50,000 credited to your account on 13-Aug-2026.',
+            expectedType: 'credit',
+            expectedAmount: 50000
+        }
+    ];
+
+    for (const tc of creditLimitCases) {
+        const res = await request(SERVER_URL, 'POST', '/api/parse-sms', { sms: tc.sms }, {
+            Cookie: authCookieHeader,
+            Origin: origin
+        });
+        assert.strictEqual(res.status, 200, `Expected 200 for SMS: ${tc.sms}`);
+        assert.strictEqual(res.body.transactionType, tc.expectedType, `Type mismatch for SMS: ${tc.sms}`);
+        assert.strictEqual(res.body.amount, tc.expectedAmount, `Amount mismatch for SMS: ${tc.sms}`);
+        if (tc.expectedMerchant) {
+            assert.strictEqual(res.body.merchant, tc.expectedMerchant, `Merchant mismatch for SMS: ${tc.sms}`);
+        }
+    }
+
     const decForecast = await request(AI_BASE_URL, 'POST', '/predict-spending', {
         monthly_spending: [
             { month: '2026-10', amount: 10000 },
@@ -271,6 +327,107 @@ async function run() {
         assert.strictEqual(hs512Res.status, 403, 'HS512 JWT must be rejected when HS256 is required');
     }
     console.log('7. JWT 9.x Signing, Verification, Expiry & Alg Restriction: PASS');
+
+    // 8. Production Startup Configuration Validation (Node.js & FastAPI)
+    const rootDir = path.resolve(__dirname, '..');
+    const validProdEnv = {
+        ...process.env,
+        NODE_ENV: 'production',
+        JWT_SECRET: 'prod_test_jwt_secret_minimum_32_characters_long',
+        MONGODB_URI: 'mongodb+srv://testuser:testpass@cluster0.example.mongodb.net/expenseTracker',
+        AI_SERVICE_TOKEN: 'prod_test_ai_token_1234567890',
+        CORS_ORIGIN: 'https://expenseai.example.com',
+        TRUST_PROXY: '1',
+        AI_SERVICE_URL: 'https://ai.expenseai.example.com/predict',
+        GEMINI_API_KEY: '',
+        ENABLE_GEMINI: 'false'
+    };
+
+    const runNodeConfigCheck = envOverrides => {
+        const env = { ...validProdEnv, ...envOverrides };
+        return spawnSync(process.execPath, ['-e', 'require("./app").validateProductionConfig();'], {
+            cwd: rootDir,
+            env,
+            encoding: 'utf8'
+        });
+    };
+
+    const validProdRes = runNodeConfigCheck({});
+    assert.strictEqual(validProdRes.status, 0, `Valid production config must pass: ${validProdRes.stderr}`);
+
+    const invalidCases = [
+        { overrides: { JWT_SECRET: 'short' }, expected: 'JWT_SECRET' },
+        { overrides: { MONGODB_URI: 'mongodb://localhost:27017/expenseTracker' }, expected: 'MONGODB_URI' },
+        { overrides: { AI_SERVICE_TOKEN: '' }, expected: 'AI_SERVICE_TOKEN' },
+        { overrides: { CORS_ORIGIN: 'http://expenseai.example.com' }, expected: 'CORS_ORIGIN' },
+        { overrides: { TRUST_PROXY: 'false' }, expected: 'TRUST_PROXY' },
+        { overrides: { AI_SERVICE_URL: '' }, expected: 'AI_SERVICE_URL' },
+        { overrides: { ENABLE_GEMINI: 'true', GEMINI_API_KEY: 'your_gemini_api_key_here' }, expected: 'GEMINI_API_KEY' }
+    ];
+
+    for (const tc of invalidCases) {
+        const res = runNodeConfigCheck(tc.overrides);
+        assert.notStrictEqual(res.status, 0, `Expected failure for invalid ${tc.expected}`);
+        assert.ok((res.stderr || '').includes(tc.expected), `Expected ${tc.expected} error in: ${res.stderr}`);
+    }
+
+    const cliSecrets = {
+        shortJwt: 'cli_short_jwt_secret_123',
+        dbUser: 'cli_db_user_never_print',
+        dbPass: 'cli_db_pass_never_print',
+        aiToken: 'cli_ai_secret_never_print_987654',
+        geminiKey: 'cli_gemini_secret_never_print_456'
+    };
+    const cliEnv = {
+        NODE_ENV: 'production',
+        PATH: process.env.PATH,
+        PORT: '3999',
+        JWT_SECRET: cliSecrets.shortJwt,
+        MONGODB_URI: `mongodb+srv://${cliSecrets.dbUser}:${cliSecrets.dbPass}@cluster0.invalid/expenseTracker`,
+        AI_SERVICE_TOKEN: cliSecrets.aiToken,
+        CORS_ORIGIN: 'http://expenseai.example.com',
+        TRUST_PROXY: '1',
+        AI_SERVICE_URL: 'https://ai.expenseai.example.com/predict',
+        ENABLE_GEMINI: 'true',
+        GEMINI_API_KEY: cliSecrets.geminiKey
+    };
+    const cliStartRes = spawnSync(process.execPath, ['app.js'], {
+        cwd: rootDir,
+        env: cliEnv,
+        encoding: 'utf8',
+        timeout: 10000
+    });
+    assert.strictEqual(cliStartRes.signal, null, 'CLI startup check must exit before timeout');
+    assert.notStrictEqual(cliStartRes.status, 0, 'node app.js must exit non-zero on invalid production config');
+    const cliStderr = cliStartRes.stderr || '';
+    const cliStdout = cliStartRes.stdout || '';
+    assert.ok(cliStderr.includes('Server startup configuration error:'), `Expected clear startup error on stderr, got: ${cliStderr}`);
+    assert.ok(cliStderr.includes('JWT_SECRET'), `Expected JWT_SECRET in stderr: ${cliStderr}`);
+    assert.ok(cliStderr.includes('CORS_ORIGIN'), `Expected CORS_ORIGIN in stderr: ${cliStderr}`);
+    assert.ok(!cliStderr.includes('at validateProductionConfig'), `Must not leak stack traces in stderr: ${cliStderr}`);
+    for (const secretVal of Object.values(cliSecrets)) {
+        assert.ok(!cliStderr.includes(secretVal) && !cliStdout.includes(secretVal), 'Must never print test secret values');
+    }
+
+    const venvPython = path.join(rootDir, 'ai-service', 'venv', 'Scripts', 'python.exe');
+    const pythonExe = process.env.PYTHON_PATH || (fs.existsSync(venvPython) ? venvPython : 'python');
+
+    const pyMissingToken = spawnSync(pythonExe, ['-c', 'import app'], {
+        cwd: path.join(rootDir, 'ai-service'),
+        env: { ...process.env, APP_ENV: 'production', NODE_ENV: 'production', AI_SERVICE_TOKEN: '' },
+        encoding: 'utf8'
+    });
+    assert.notStrictEqual(pyMissingToken.status, 0, 'FastAPI production startup without AI_SERVICE_TOKEN must fail');
+    assert.ok((pyMissingToken.stderr || '').includes('AI_SERVICE_TOKEN'));
+
+    const pyValidToken = spawnSync(pythonExe, ['-c', 'import app'], {
+        cwd: path.join(rootDir, 'ai-service'),
+        env: { ...process.env, APP_ENV: 'production', NODE_ENV: 'production', AI_SERVICE_TOKEN: 'prod_test_ai_token_1234567890' },
+        encoding: 'utf8'
+    });
+    assert.strictEqual(pyValidToken.status, 0, `FastAPI production startup with token must pass: ${pyValidToken.stderr}`);
+
+    console.log('8. Production Configuration Validation (Node & FastAPI): PASS');
 
     console.log('\n==================================================');
     console.log('ALL AUDIT REGRESSION TESTS PASSED! ✅');

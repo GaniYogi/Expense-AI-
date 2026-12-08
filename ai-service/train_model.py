@@ -14,7 +14,7 @@ def main():
 
     print(f"[+] Loading dataset from {data_path}...")
     df = pd.read_csv(data_path)
-    df.dropna(subset=['description', 'category'], inplace=True)
+    df = df.dropna(subset=['description', 'category'])
     df['description'] = df['description'].astype(str).str.strip().str.lower()
 
     X = df['description']

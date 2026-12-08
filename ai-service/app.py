@@ -13,6 +13,36 @@ from sklearn.ensemble import IsolationForest
 from sklearn.linear_model import LinearRegression
 
 app = FastAPI(title="Expense AI Service (Complete Phase 1-5 Pipeline)", version="5.0.0")
+
+
+def is_placeholder_value(value: str) -> bool:
+    trimmed = (value or "").strip()
+    lower = trimmed.lower()
+    return (
+        not lower
+        or lower.startswith("your_")
+        or lower.startswith("replace_with_")
+        or lower.startswith("changeme")
+        or "placeholder" in lower
+    )
+
+
+def is_production_env() -> bool:
+    env = (os.getenv("APP_ENV") or os.getenv("ENVIRONMENT") or os.getenv("NODE_ENV") or "").strip().lower()
+    return env == "production"
+
+
+def validate_production_config() -> None:
+    if not is_production_env():
+        return
+    token = os.getenv("AI_SERVICE_TOKEN", "").strip()
+    if is_placeholder_value(token) or len(token) < 16:
+        raise RuntimeError(
+            "AI_SERVICE_TOKEN must be configured with at least 16 non-placeholder characters in production."
+        )
+
+
+validate_production_config()
 service_token = os.getenv("AI_SERVICE_TOKEN", "").strip()
 
 @app.middleware("http")
@@ -244,6 +274,8 @@ def extract_merchant(text: str) -> str:
 def extract_transaction_type(text: str) -> str:
     text_lower = text.lower()
     cleaned = re.sub(r'\b(credit|debit)\s+card\b', 'card', text_lower)
+    cleaned = re.sub(r'\b(?:available|avl\.?|remaining|rem\.?)\s+credit(?:\s+limit)?\b', 'limit', cleaned)
+    cleaned = re.sub(r'\b(?:total|current|curr\.?)?\s*credit\s+limit\b', 'limit', cleaned)
     if re.search(r'\b(credited|credit|received|deposited|added|refunded?)\b', cleaned):
         return "credit"
     if re.search(r'\b(debited|debit|spent|paid|withdrawn|charged|purchase)\b', cleaned):
