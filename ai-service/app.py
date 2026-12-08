@@ -1,15 +1,40 @@
 import os
 import re
+import hmac
+import ipaddress
 from datetime import datetime, timedelta
 from typing import Optional, List, Dict, Any
-from fastapi import FastAPI, HTTPException
-from pydantic import BaseModel
+from fastapi import FastAPI, HTTPException, Request
+from fastapi.responses import JSONResponse
+from pydantic import BaseModel, Field
 import joblib
 import numpy as np
 from sklearn.ensemble import IsolationForest
 from sklearn.linear_model import LinearRegression
 
 app = FastAPI(title="Expense AI Service (Complete Phase 1-5 Pipeline)", version="5.0.0")
+service_token = os.getenv("AI_SERVICE_TOKEN", "").strip()
+
+@app.middleware("http")
+async def restrict_service_access(request: Request, call_next):
+    if request.url.path == "/":
+        return await call_next(request)
+
+    supplied_token = request.headers.get("x-ai-service-token", "")
+    if service_token:
+        if not hmac.compare_digest(supplied_token, service_token):
+            return JSONResponse(status_code=401, content={"detail": "Service authentication required."})
+    else:
+        host = request.client.host if request.client else ""
+        try:
+            client_ip = ipaddress.ip_address(host)
+            loopback = client_ip.is_loopback or bool(client_ip.ipv4_mapped and client_ip.ipv4_mapped.is_loopback)
+        except ValueError:
+            loopback = False
+        if not loopback:
+            return JSONResponse(status_code=403, content={"detail": "AI service is restricted to local callers."})
+
+    return await call_next(request)
 
 base_dir = os.path.dirname(os.path.abspath(__file__))
 model_path = os.path.join(base_dir, "model", "expense_classifier.pkl")
@@ -21,9 +46,14 @@ vectorizer = None
 def load_artifacts():
     global model, vectorizer
     if os.path.exists(model_path) and os.path.exists(vectorizer_path):
-        model = joblib.load(model_path)
-        vectorizer = joblib.load(vectorizer_path)
-        print("[SUCCESS] ML model and vectorizer loaded successfully.")
+        try:
+            model = joblib.load(model_path)
+            vectorizer = joblib.load(vectorizer_path)
+            print("[SUCCESS] ML model and vectorizer loaded successfully.")
+        except Exception as exc:
+            model = None
+            vectorizer = None
+            print(f"[ERROR] ML artifacts could not be loaded ({type(exc).__name__}).")
     else:
         print("[WARNING] ML model or vectorizer not found. Please run train_model.py first.")
 
@@ -31,8 +61,8 @@ load_artifacts()
 
 # Pydantic Schemas
 class PredictRequest(BaseModel):
-    text: Optional[str] = None
-    description: Optional[str] = None
+    text: Optional[str] = Field(default=None, max_length=5000)
+    description: Optional[str] = Field(default=None, max_length=5000)
 
 class PredictResponse(BaseModel):
     merchant: str
@@ -41,8 +71,8 @@ class PredictResponse(BaseModel):
     confidence: float
 
 class ParseSMSRequest(BaseModel):
-    sms: Optional[str] = None
-    message: Optional[str] = None
+    sms: Optional[str] = Field(default=None, max_length=5000)
+    message: Optional[str] = Field(default=None, max_length=5000)
 
 class ParseSMSResponse(BaseModel):
     merchant: str
@@ -55,14 +85,14 @@ class ParseSMSResponse(BaseModel):
 
 class ExpenseItem(BaseModel):
     id: Optional[str] = None
-    amount: float
-    category: str
-    merchant: Optional[str] = "Unknown"
-    date: Optional[str] = None
-    description: Optional[str] = ""
+    amount: float = Field(gt=0, le=1_000_000_000_000)
+    category: str = Field(max_length=100)
+    merchant: Optional[str] = Field(default="Unknown", max_length=200)
+    date: Optional[str] = Field(default=None, max_length=40)
+    description: Optional[str] = Field(default="", max_length=2000)
 
 class DetectAnomaliesRequest(BaseModel):
-    expenses: List[ExpenseItem]
+    expenses: List[ExpenseItem] = Field(max_length=5000)
 
 class AnomalyDetail(BaseModel):
     id: Optional[str] = None
@@ -82,12 +112,12 @@ class DetectAnomaliesResponse(BaseModel):
     anomalies: List[AnomalyDetail] = []
 
 class MonthlySpendingItem(BaseModel):
-    month: str
-    amount: float
+    month: str = Field(pattern=r"^\d{4}-\d{2}$")
+    amount: float = Field(ge=0, le=1_000_000_000_000)
 
 class PredictSpendingRequest(BaseModel):
-    monthly_spending: List[MonthlySpendingItem]
-    category_monthly: Optional[Dict[str, List[MonthlySpendingItem]]] = {}
+    monthly_spending: List[MonthlySpendingItem] = Field(max_length=120)
+    category_monthly: Optional[Dict[str, List[MonthlySpendingItem]]] = Field(default=None, max_length=100)
 
 class CategoryForecastItem(BaseModel):
     category: str
@@ -119,8 +149,8 @@ class MonthlySummary(BaseModel):
 
 class GenerateInsightsRequest(BaseModel):
     monthlySummary: Optional[MonthlySummary] = None
-    categorySummary: Optional[List[CategorySummaryItem]] = []
-    anomalies: Optional[List[Dict[str, Any]]] = []
+    categorySummary: Optional[List[CategorySummaryItem]] = Field(default=None, max_length=100)
+    anomalies: Optional[List[Dict[str, Any]]] = Field(default=None, max_length=100)
     forecast: Optional[Dict[str, Any]] = None
 
 class InsightItem(BaseModel):
@@ -147,8 +177,7 @@ def extract_amount(text: str) -> float:
     patterns = [
         r'(?:rs\.?|inr|₹)\s*(\d+(?:,\d+)*(?:\.\d{1,2})?)',
         r'(\d+(?:,\d+)*(?:\.\d{1,2})?)\s*(?:rs\.?|inr|₹)',
-        r'(?:paid|debited|credited|spent|amount|withdrawn|charged)\s+(?:by\s+)?(?:with\s+)?(?:rs\.?|inr|₹)?\s*(\d+(?:,\d+)*(?:\.\d{1,2})?)',
-        r'(\d+(?:\.\d{1,2})?)'
+        r'(?:paid|debited|credited|spent|amount|withdrawn|charged)\s+(?:by\s+)?(?:with\s+)?(?:(?:rs\.?|inr|₹)\s*)?(\d+(?:,\d+)*(?:\.\d{1,2})?)'
     ]
     for p in patterns:
         m = re.search(p, text, re.IGNORECASE)
@@ -164,6 +193,8 @@ def extract_amount(text: str) -> float:
 
 def extract_merchant(text: str) -> str:
     text_lower = text.lower()
+    if "d-mart" in text_lower:
+        return "D-Mart"
     for brand in KNOWN_MERCHANTS:
         if brand in text_lower:
             return brand.capitalize()
@@ -175,7 +206,7 @@ def extract_merchant(text: str) -> str:
     for p in patterns:
         m = re.search(p, text, re.IGNORECASE)
         if m:
-            candidate = m.group(1).strip()
+            candidate = m.group(1).strip(" .,:;")
             noise = {'a', 'an', 'the', 'rs', 'inr', 'rupees', 'paid', 'debited', 'credited',
                      'amount', 'for', 'on', 'ride', 'subscription', 'purchase', 'with',
                      'account', 'card', 'charged', 'been', 'has', 'your'}
@@ -212,15 +243,11 @@ def extract_merchant(text: str) -> str:
 
 def extract_transaction_type(text: str) -> str:
     text_lower = text.lower()
-    credit_keywords = ['credited', 'credit', 'received', 'deposited', 'added']
-    debit_keywords = ['debited', 'debit', 'spent', 'paid', 'withdrawn', 'charged', 'purchase']
-    
-    for kw in credit_keywords:
-        if kw in text_lower:
-            return "credit"
-    for kw in debit_keywords:
-        if kw in text_lower:
-            return "debit"
+    cleaned = re.sub(r'\b(credit|debit)\s+card\b', 'card', text_lower)
+    if re.search(r'\b(credited|credit|received|deposited|added|refunded?)\b', cleaned):
+        return "credit"
+    if re.search(r'\b(debited|debit|spent|paid|withdrawn|charged|purchase)\b', cleaned):
+        return "debit"
     return "debit"
 
 def extract_date(text: str) -> str:
@@ -236,12 +263,13 @@ def extract_date(text: str) -> str:
 
     m = re.search(r'(\d{1,2})[-/](\d{1,2})[-/](\d{4})', text)
     if m:
-        day, month, year = m.groups()
-        try:
-            d = datetime(int(year), int(month), int(day))
-            return d.strftime('%Y-%m-%d')
-        except ValueError:
-            pass
+        first, second, year = m.groups()
+        for month, day in ((second, first), (first, second)):
+            try:
+                d = datetime(int(year), int(month), int(day))
+                return d.strftime('%Y-%m-%d')
+            except ValueError:
+                pass
 
     m = re.search(r'(\d{4})[-/](\d{1,2})[-/](\d{1,2})', text)
     if m:
@@ -259,10 +287,11 @@ def get_next_month_str(current_month_str: str) -> str:
         dt = datetime.strptime(current_month_str + "-01", "%Y-%m-%d")
         if dt.month == 12:
             return f"{dt.year + 1}-01"
-        else:
-            return f"{dt.year}-{dt.month + 1:02d}"
+        return f"{dt.year}-{dt.month + 1:02d}"
     except Exception:
         now = datetime.now()
+        if now.month == 12:
+            return f"{now.year + 1}-01"
         return f"{now.year}-{now.month + 1:02d}"
 
 @app.get("/")
@@ -327,6 +356,8 @@ def parse_sms(payload: ParseSMSRequest):
         raise HTTPException(status_code=500, detail="AI Model is not initialized.")
 
     amount = extract_amount(sms_text)
+    if amount <= 0:
+        raise HTTPException(status_code=400, detail="Could not detect a valid transaction amount.")
     merchant = extract_merchant(sms_text)
     tx_type = extract_transaction_type(sms_text)
     tx_date = extract_date(sms_text)

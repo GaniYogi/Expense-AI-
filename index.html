@@ -437,7 +437,7 @@
         <form id="signup-form" class="hidden">
             <div class="form-group">
                 <label>Username</label>
-                <input type="text" id="signup-username" placeholder="Choose a username" required autocomplete="username">
+                <input type="text" id="signup-username" placeholder="Choose a username" required minlength="3" maxlength="32" autocomplete="username">
             </div>
             <div class="form-group">
                 <label>Email</label>
@@ -445,7 +445,7 @@
             </div>
             <div class="form-group">
                 <label>Password</label>
-                <input type="password" id="signup-password" placeholder="Create a strong password" required autocomplete="new-password">
+                <input type="password" id="signup-password" placeholder="Create a strong password (min 8 chars)" required minlength="8" autocomplete="new-password">
             </div>
             <button type="submit" class="btn-submit" id="signup-submit-btn">Create Account →</button>
         </form>
@@ -465,7 +465,7 @@
 
 
 <script>
-const API_URL = 'http://localhost:3000';
+const API_URL = '';
 
 // Elements
 const modal       = document.getElementById('auth-modal');
@@ -476,8 +476,11 @@ const authMessage = document.getElementById('auth-message');
 const switchText  = document.getElementById('switch-text');
 const showLoginCt = document.getElementById('show-login-container');
 
-// If already logged in, go to dashboard
-if (localStorage.getItem('token')) window.location.href = '/dashboard';
+// Clear tokens created by older versions; the browser now uses an HttpOnly cookie.
+localStorage.removeItem('token');
+fetch('/api/session', { credentials: 'same-origin' }).then(resp => {
+    if (resp.ok) window.location.href = '/dashboard';
+}).catch(() => {});
 
 // Open modal
 function openModal(mode = 'login') {
@@ -536,13 +539,13 @@ loginForm.addEventListener('submit', async function (e) {
         const resp = await fetch(`${API_URL}/api/login`, {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
+            credentials: 'same-origin',
             body: JSON.stringify({ username, password })
         });
-        const data = await resp.json();
+        const data = await resp.json().catch(() => ({}));
 
         if (!resp.ok) throw new Error(data.error || 'Login failed');
 
-        localStorage.setItem('token',    data.token);
         localStorage.setItem('username', data.username || username);
 
         setMsg('✅ Login successful! Redirecting...', 'success');
@@ -572,9 +575,10 @@ signupForm.addEventListener('submit', async function (e) {
         const r1 = await fetch(`${API_URL}/api/register`, {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
+            credentials: 'same-origin',
             body: JSON.stringify({ username, email, password })
         });
-        const d1 = await r1.json();
+        const d1 = await r1.json().catch(() => ({}));
         if (!r1.ok) throw new Error(d1.error || 'Registration failed');
 
         setMsg('✅ Account created! Logging you in...', 'success');
@@ -583,12 +587,12 @@ signupForm.addEventListener('submit', async function (e) {
         const r2 = await fetch(`${API_URL}/api/login`, {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
+            credentials: 'same-origin',
             body: JSON.stringify({ username, password })
         });
-        const d2 = await r2.json();
+        const d2 = await r2.json().catch(() => ({}));
         if (!r2.ok) throw new Error(d2.error || 'Auto-login failed');
 
-        localStorage.setItem('token',    d2.token);
         localStorage.setItem('username', d2.username || username);
 
         setTimeout(() => { window.location.href = '/dashboard'; }, 800);

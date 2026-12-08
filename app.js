@@ -1,11 +1,103 @@
 require('dotenv').config();
 const express  = require('express');
 const mongoose = require('mongoose');
-const bodyParser = require('body-parser');
 const cors     = require('cors');
 const jwt      = require('jsonwebtoken');
 const bcrypt   = require('bcryptjs');
 const path     = require('path');
+
+const AUTH_COOKIE = 'expenseai_auth';
+const TOKEN_TTL_MS = 24 * 60 * 60 * 1000;
+const configuredOrigins = new Set(
+    (process.env.CORS_ORIGIN || '').split(',').map(origin => origin.trim()).filter(Boolean)
+);
+
+function authCookieOptions() {
+    return {
+        httpOnly: true,
+        secure: process.env.NODE_ENV === 'production',
+        sameSite: 'strict',
+        path: '/',
+        maxAge: TOKEN_TTL_MS
+    };
+}
+
+function rateLimit(limit, windowMs) {
+    const clients = new Map();
+    return (req, res, next) => {
+        const now = Date.now();
+        const key = req.ip || req.socket.remoteAddress || 'unknown';
+        let client = clients.get(key);
+        if (!client || now >= client.resetAt) {
+            client = { count: 0, resetAt: now + windowMs };
+            clients.set(key, client);
+        }
+
+        if (client.count >= limit) {
+            res.setHeader('Retry-After', Math.ceil((client.resetAt - now) / 1000));
+            return res.status(429).json({ error: 'Too many attempts. Please try again later.' });
+        }
+
+        client.count += 1;
+        if (clients.size > 10000) {
+            for (const [clientKey, value] of clients) {
+                if (now >= value.resetAt) clients.delete(clientKey);
+            }
+        }
+        next();
+    };
+}
+
+const loginRateLimit = rateLimit(10, 15 * 60 * 1000);
+const registerRateLimit = rateLimit(5, 60 * 60 * 1000);
+const aiRateLimit = rateLimit(60, 10 * 60 * 1000);
+
+function requestHasTrustedOrigin(req) {
+    let origin = req.get('origin');
+    if (!origin) {
+        const referer = req.get('referer');
+        if (referer) {
+            try {
+                origin = new URL(referer).origin;
+            } catch (_) {
+                return false;
+            }
+        }
+    }
+    if (!origin) return false;
+    const sameOrigin = `${req.protocol}://${req.get('host')}`;
+    return origin === sameOrigin || configuredOrigins.has(origin);
+}
+
+function escapeRegex(value) {
+    return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+function aiErrorStatus(upstreamStatus) {
+    if (upstreamStatus === 400 || upstreamStatus === 422) return 400;
+    if (upstreamStatus === 401 || upstreamStatus === 403 || upstreamStatus >= 500) return 502;
+    return upstreamStatus;
+}
+
+function aiServiceHeaders() {
+    const token = process.env.AI_SERVICE_TOKEN;
+    return token ? { 'X-AI-Service-Token': token } : {};
+}
+
+async function fetchAiService(url, payload, timeoutMs = 6000) {
+    const controller = new AbortController();
+    const timeoutId = setTimeout(() => controller.abort(), timeoutMs);
+    try {
+        return await fetch(url, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', ...aiServiceHeaders() },
+            body: JSON.stringify(payload),
+            signal: controller.signal
+        });
+    } finally {
+        clearTimeout(timeoutId);
+    }
+}
 
 // ── Schemas ───────────────────────────────────────────────────────────────────
 const ExpenseSchema = new mongoose.Schema({
@@ -22,39 +114,95 @@ const ExpenseSchema = new mongoose.Schema({
 const UserSchema = new mongoose.Schema({
     username: { type: String, required: true, unique: true },
     email:    { type: String, required: true, unique: true },
-    password: { type: String, required: true },
+    password: { type: String, required: true, select: false },
     budget:   { type: Number, default: 0 },
     expenses: [ExpenseSchema]
 });
 
 const User = mongoose.model('User', UserSchema);
 
+const MAX_MONETARY_AMOUNT = 1_000_000_000_000;
+
+function parseAmount(value, allowZero = false, max = MAX_MONETARY_AMOUNT) {
+    if (typeof value !== 'number' && typeof value !== 'string') return null;
+    if (typeof value === 'string' && !value.trim()) return null;
+    const amount = Number(value);
+    if (!Number.isFinite(amount)) return null;
+    if (allowZero ? amount < 0 : amount <= 0) return null;
+    if (max !== null && amount > max) return null;
+    return amount;
+}
+
+function csvCell(value) {
+    let text = String(value ?? '');
+    if (/^[\t\r\n ]*[=+\-@]/.test(text)) text = `'${text}`;
+    return `"${text.replace(/"/g, '""')}"`;
+}
+
 // ── App setup ─────────────────────────────────────────────────────────────────
+mongoose.set('strictQuery', true);
 const app = express();
-const corsOrigin = process.env.CORS_ORIGIN || '*';
-app.use(cors({ origin: corsOrigin }));
-app.use(bodyParser.json());
+app.disable('x-powered-by');
+if (process.env.TRUST_PROXY !== undefined) {
+    const rawTrust = process.env.TRUST_PROXY.trim().toLowerCase();
+    if (rawTrust === 'true') app.set('trust proxy', true);
+    else if (rawTrust === 'false') app.set('trust proxy', false);
+    else if (/^\d+$/.test(rawTrust)) app.set('trust proxy', Number(rawTrust));
+    else if (rawTrust) app.set('trust proxy', process.env.TRUST_PROXY.trim());
+} else if (process.env.NODE_ENV === 'production') {
+    app.set('trust proxy', 1);
+}
+app.use(cors({
+    origin(origin, callback) {
+        callback(null, !origin || configuredOrigins.has(origin));
+    },
+    credentials: true
+}));
+app.use(express.json({ limit: '16kb' }));
+app.use('/api', (req, res, next) => {
+    if (['POST', 'PUT', 'PATCH'].includes(req.method) &&
+        (!req.body || typeof req.body !== 'object' || Array.isArray(req.body))) {
+        return res.status(400).json({ error: 'A JSON object is required.' });
+    }
+    next();
+});
+app.use((req, res, next) => {
+    if (req.path.startsWith('/api/')) res.setHeader('Cache-Control', 'no-store');
+    next();
+});
 
 // ── Security Headers ──────────────────────────────────────────────────────────
 app.use((req, res, next) => {
     res.setHeader('X-Content-Type-Options', 'nosniff');
     res.setHeader('X-Frame-Options', 'DENY');
-    res.setHeader('X-XSS-Protection', '1; mode=block');
+    res.setHeader('X-XSS-Protection', '0');
+    res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
+    res.setHeader('Permissions-Policy', 'camera=(), microphone=(), geolocation=()');
+    res.setHeader('Content-Security-Policy', "default-src 'self'; script-src 'self' 'unsafe-inline' https://cdn.jsdelivr.net; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src 'self' https://fonts.gstatic.com data:; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'");
+    if (process.env.NODE_ENV === 'production') {
+        res.setHeader('Strict-Transport-Security', 'max-age=31536000; includeSubDomains');
+    }
     next();
 });
 
-app.use(express.static(path.join(__dirname)));
-
 // ── Auth middleware ───────────────────────────────────────────────────────────
 const auth = (req, res, next) => {
-    const token = (req.headers['authorization'] || '').split(' ')[1];
+    const authorization = req.get('authorization') || '';
+    const bearerMatch = authorization.match(/^Bearer\s+(.+)$/i);
+    const cookieToken = (req.headers.cookie || '').split(';').map(part => part.trim())
+        .find(part => part.startsWith(`${AUTH_COOKIE}=`))?.slice(AUTH_COOKIE.length + 1);
+    const token = cookieToken || (bearerMatch && bearerMatch[1]);
     if (!token) return res.sendStatus(401);
+    req.authViaCookie = Boolean(cookieToken);
+    if (req.authViaCookie && !['GET', 'HEAD', 'OPTIONS'].includes(req.method) && !requestHasTrustedOrigin(req)) {
+        return res.status(403).json({ error: 'Invalid request origin.' });
+    }
     const secret = process.env.JWT_SECRET;
     if (!secret) {
         console.error('CRITICAL: JWT_SECRET environment variable is missing.');
         return res.status(500).json({ error: 'Server authentication configuration error.' });
     }
-    jwt.verify(token, secret, (err, user) => {
+    jwt.verify(token, secret, { algorithms: ['HS256'] }, (err, user) => {
         if (err) return res.sendStatus(403);
         req.user = user;
         next();
@@ -62,20 +210,31 @@ const auth = (req, res, next) => {
 };
 
 // ── Register ──────────────────────────────────────────────────────────────────
-app.post('/api/register', async (req, res) => {
+app.post('/api/register', registerRateLimit, async (req, res) => {
     try {
         const { username, email, password } = req.body;
         if (!username || !email || !password)
             return res.status(400).json({ error: 'All fields are required' });
-        if (typeof password !== 'string' || password.length < 6)
-            return res.status(400).json({ error: 'Password must be at least 6 characters long' });
+        if (typeof username !== 'string' || username.trim().length < 3 || username.trim().length > 32 ||
+            typeof email !== 'string' || email.trim().length > 254 || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email.trim()) ||
+            typeof password !== 'string' || password.length < 8 || Buffer.byteLength(password, 'utf8') > 72) {
+            return res.status(400).json({ error: 'Enter a valid username (3-32 chars), email, and a password between 8 characters and 72 bytes.' });
+        }
+        const trimmedUsername = username.trim();
+        const normalizedEmail = email.trim().toLowerCase();
+        const existingUsername = await User.findOne({
+            username: { $regex: new RegExp('^' + escapeRegex(trimmedUsername) + '$', 'i') }
+        }).select('_id');
+        if (existingUsername) {
+            return res.status(409).json({ error: 'That username is already taken. Please login or use a different username.' });
+        }
         const hashed = await bcrypt.hash(password, 10);
-        const user = new User({ username: username.trim(), email: email.trim(), password: hashed });
+        const user = new User({ username: trimmedUsername, email: normalizedEmail, password: hashed });
         await user.save();
         res.status(201).json({ message: 'User registered successfully' });
     } catch (err) {
         if (err.code === 11000) {
-            const field = Object.keys(err.keyPattern)[0];
+            const field = Object.keys(err.keyPattern || err.keyValue || {})[0] || 'account';
             return res.status(409).json({ error: `That ${field} is already taken. Please login or use a different ${field}.` });
         }
         res.status(500).json({ error: 'An error occurred during registration.' });
@@ -83,46 +242,76 @@ app.post('/api/register', async (req, res) => {
 });
 
 // ── Login ─────────────────────────────────────────────────────────────────────
-app.post('/api/login', async (req, res) => {
+app.post('/api/login', loginRateLimit, async (req, res) => {
     try {
         const { username, password } = req.body;
-        if (!username || !password) return res.status(400).json({ error: 'Username and password are required' });
+        if (typeof username !== 'string' || !username.trim() || typeof password !== 'string' || !password) {
+            return res.status(400).json({ error: 'Username and password are required' });
+        }
         const trimmed = username.trim();
         const user = await User.findOne({
-            username: { $regex: new RegExp('^' + trimmed.replace(/[.*+?^${}()|[\]\\]/g, '\\$&') + '$', 'i') }
-        });
-        if (!user) return res.status(400).json({ error: 'User not found. Please check your username or sign up.' });
+            username: { $regex: new RegExp('^' + escapeRegex(trimmed) + '$', 'i') }
+        }).select('+password');
+        if (!user) return res.status(401).json({ error: 'Invalid username or password.' });
         const valid = await bcrypt.compare(password, user.password);
-        if (!valid) return res.status(400).json({ error: 'Invalid password' });
+        if (!valid) return res.status(401).json({ error: 'Invalid username or password.' });
         const secret = process.env.JWT_SECRET;
         if (!secret) {
             console.error('CRITICAL: JWT_SECRET environment variable is missing.');
             return res.status(500).json({ error: 'Server authentication configuration error.' });
         }
-        const token = jwt.sign({ id: user._id, username: user.username }, secret, { expiresIn: '24h' });
-        res.json({ token, username: user.username });
+        const token = jwt.sign({ id: user._id, username: user.username }, secret, {
+            algorithm: 'HS256',
+            expiresIn: '24h'
+        });
+        res.cookie(AUTH_COOKIE, token, authCookieOptions());
+        res.json(req.get('origin') ? { username: user.username } : { token, username: user.username });
     } catch (err) {
         res.status(500).json({ error: 'An error occurred during login.' });
     }
+});
+
+app.post('/api/logout', (req, res) => {
+    if ((req.headers.cookie || '').includes(`${AUTH_COOKIE}=`) && !requestHasTrustedOrigin(req)) {
+        return res.status(403).json({ error: 'Invalid request origin.' });
+    }
+    const { httpOnly, secure, sameSite, path: cookiePath } = authCookieOptions();
+    res.clearCookie(AUTH_COOKIE, { httpOnly, secure, sameSite, path: cookiePath });
+    res.json({ message: 'Logged out successfully' });
+});
+
+app.get('/api/session', auth, (req, res) => {
+    res.json({ username: req.user.username });
 });
 
 // ── Add expense ───────────────────────────────────────────────────────────────
 app.post('/api/expenses', auth, async (req, res) => {
     try {
         const { category, amount, description, merchant, aiCategorized, aiConfidence, date, transactionType } = req.body;
-        const parsedAmount = parseFloat(amount);
-        if (amount === undefined || amount === null || isNaN(parsedAmount) || parsedAmount <= 0 || !isFinite(parsedAmount)) {
+        const parsedAmount = parseAmount(amount);
+        if (parsedAmount === null) {
             return res.status(400).json({ error: 'Valid positive amount is required' });
         }
-        
+
         const type = transactionType || 'debit';
         if (!['debit', 'credit'].includes(type)) {
             return res.status(400).json({ error: 'Invalid transactionType. Must be debit or credit.' });
         }
 
-        const safeDescription = typeof description === 'string' ? description.slice(0, 2000) : '';
-        const safeMerchant    = typeof merchant === 'string' ? merchant.slice(0, 200) : '';
-        const safeCategory    = typeof category === 'string' ? category.slice(0, 100) : 'Other';
+        const hasDate = date !== undefined && date !== null && (typeof date !== 'string' || date.trim() !== '');
+        if ((category !== undefined && (typeof category !== 'string' || category.length > 100)) ||
+            (description !== undefined && (typeof description !== 'string' || description.length > 2000)) ||
+            (merchant !== undefined && (typeof merchant !== 'string' || merchant.length > 200)) ||
+            (aiCategorized !== undefined && typeof aiCategorized !== 'boolean') ||
+            (aiConfidence !== undefined && parseAmount(aiConfidence, true, 1) === null) ||
+            (date !== undefined && date !== null && typeof date !== 'string') ||
+            (hasDate && Number.isNaN(new Date(date).getTime()))) {
+            return res.status(400).json({ error: 'One or more expense fields are invalid.' });
+        }
+
+        const safeDescription = description ? description.trim() : '';
+        const safeMerchant = merchant ? merchant.trim() : '';
+        const safeCategory = category ? category.trim() : 'Other';
 
         const user = await User.findById(req.user.id);
         if (!user) return res.status(404).json({ error: 'User not found' });
@@ -133,9 +322,9 @@ app.post('/api/expenses', auth, async (req, res) => {
             merchant:        safeMerchant,
             description:     safeDescription,
             transactionType: type,
-            aiCategorized:   Boolean(aiCategorized),
-            aiConfidence:    aiConfidence && !isNaN(parseFloat(aiConfidence)) ? parseFloat(aiConfidence) : 0,
-            date:            date && !isNaN(new Date(date).getTime()) ? new Date(date) : new Date()
+            aiCategorized:   aiCategorized || false,
+            aiConfidence:    aiConfidence === undefined ? 0 : Number(aiConfidence),
+            date:            hasDate ? new Date(date) : new Date()
         });
         await user.save();
         const added = user.expenses[user.expenses.length - 1];
@@ -160,15 +349,22 @@ app.get('/api/expenses', auth, async (req, res) => {
 // ── Edit expense ──────────────────────────────────────────────────────────────
 app.put('/api/expenses/:id', auth, async (req, res) => {
     try {
+        if (!mongoose.isValidObjectId(req.params.id)) return res.status(400).json({ error: 'Invalid expense id.' });
         const { category, amount, description, merchant, aiCategorized, aiConfidence, date, transactionType } = req.body;
-        if (amount !== undefined) {
-            const parsedAmount = parseFloat(amount);
-            if (isNaN(parsedAmount) || parsedAmount <= 0 || !isFinite(parsedAmount)) {
-                return res.status(400).json({ error: 'Valid positive amount is required' });
-            }
+        const parsedAmount = amount === undefined ? undefined : parseAmount(amount);
+        if (amount !== undefined && parsedAmount === null) {
+            return res.status(400).json({ error: 'Valid positive amount is required' });
         }
         if (transactionType !== undefined && !['debit', 'credit'].includes(transactionType)) {
             return res.status(400).json({ error: 'Invalid transactionType. Must be debit or credit.' });
+        }
+        if ((category !== undefined && (typeof category !== 'string' || category.length > 100)) ||
+            (description !== undefined && (typeof description !== 'string' || description.length > 2000)) ||
+            (merchant !== undefined && (typeof merchant !== 'string' || merchant.length > 200)) ||
+            (aiCategorized !== undefined && typeof aiCategorized !== 'boolean') ||
+            (aiConfidence !== undefined && parseAmount(aiConfidence, true, 1) === null) ||
+            (date !== undefined && (typeof date !== 'string' || !date.trim() || Number.isNaN(new Date(date).getTime())))) {
+            return res.status(400).json({ error: 'One or more expense fields are invalid.' });
         }
         const user = await User.findById(req.user.id);
         if (!user) return res.status(404).json({ error: 'User not found' });
@@ -176,14 +372,14 @@ app.put('/api/expenses/:id', auth, async (req, res) => {
         const expense = user.expenses.id(req.params.id);
         if (!expense) return res.status(404).json({ error: 'Expense not found' });
 
-        if (category)                       expense.category        = typeof category === 'string' ? category.slice(0, 100) : expense.category;
-        if (amount !== undefined)           expense.amount          = parseFloat(amount);
-        if (merchant !== undefined)         expense.merchant        = typeof merchant === 'string' ? merchant.slice(0, 200) : '';
-        if (description !== undefined)      expense.description     = typeof description === 'string' ? description.slice(0, 2000) : '';
+        if (category !== undefined)         expense.category        = category.trim() || 'Other';
+        if (amount !== undefined)           expense.amount          = parsedAmount;
+        if (merchant !== undefined)         expense.merchant        = merchant.trim();
+        if (description !== undefined)      expense.description     = description.trim();
         if (transactionType !== undefined)  expense.transactionType = transactionType;
-        if (aiCategorized !== undefined)    expense.aiCategorized   = Boolean(aiCategorized);
-        if (aiConfidence !== undefined)     expense.aiConfidence    = parseFloat(aiConfidence) || 0;
-        if (date && !isNaN(new Date(date).getTime())) expense.date   = new Date(date);
+        if (aiCategorized !== undefined)    expense.aiCategorized   = aiCategorized;
+        if (aiConfidence !== undefined)     expense.aiConfidence    = Number(aiConfidence);
+        if (date !== undefined)             expense.date            = new Date(date);
 
         await user.save();
         res.json(expense);
@@ -195,6 +391,7 @@ app.put('/api/expenses/:id', auth, async (req, res) => {
 // ── Delete expense ────────────────────────────────────────────────────────────
 app.delete('/api/expenses/:id', auth, async (req, res) => {
     try {
+    if (!mongoose.isValidObjectId(req.params.id)) return res.status(400).json({ error: 'Invalid expense id.' });
         const user = await User.findById(req.user.id);
         if (!user) return res.status(404).json({ error: 'User not found' });
         const expense = user.expenses.id(req.params.id);
@@ -203,7 +400,7 @@ app.delete('/api/expenses/:id', auth, async (req, res) => {
         await user.save();
         res.json({ message: 'Expense deleted' });
     } catch (err) {
-        res.status(500).json({ error: err.message });
+        res.status(500).json({ error: 'An error occurred while deleting the expense.' });
     }
 });
 
@@ -211,16 +408,26 @@ app.delete('/api/expenses/:id', auth, async (req, res) => {
 app.get('/api/stats', auth, async (req, res) => {
     try {
         const user = await User.findById(req.user.id);
-        const expenses = user.expenses;
+        if (!user) return res.status(404).json({ error: 'User not found' });
+        const allExpenses = user.expenses;
+        const expenses = allExpenses.filter(expense => expense.transactionType !== 'credit');
         const now = new Date();
         const cm = now.getMonth(), cy = now.getFullYear();
 
         const total = expenses.reduce((s, e) => s + e.amount, 0);
+        const totalIncome = allExpenses.filter(e => e.transactionType === 'credit').reduce((s, e) => s + e.amount, 0);
         const thisMonthExp = expenses.filter(e => {
             const d = new Date(e.date);
             return d.getMonth() === cm && d.getFullYear() === cy;
         });
         const thisMonth = thisMonthExp.reduce((s, e) => s + e.amount, 0);
+        const thisMonthIncome = allExpenses
+            .filter(e => e.transactionType === 'credit' && new Date(e.date).getMonth() === cm && new Date(e.date).getFullYear() === cy)
+            .reduce((s, e) => s + e.amount, 0);
+        const thisMonthTransactions = allExpenses.filter(e => {
+            const d = new Date(e.date);
+            return d.getMonth() === cm && d.getFullYear() === cy;
+        });
 
         const allCategories = expenses.reduce((acc, e) => {
             acc[e.category] = (acc[e.category] || 0) + e.amount;
@@ -246,15 +453,15 @@ app.get('/api/stats', auth, async (req, res) => {
         const topCategory = Object.entries(allCategories).sort((a, b) => b[1] - a[1])[0];
 
         res.json({
-            total, thisMonth,
-            count: expenses.length,
-            thisMonthCount: thisMonthExp.length,
+            total, thisMonth, totalIncome, thisMonthIncome,
+            count: allExpenses.length,
+            thisMonthCount: thisMonthTransactions.length,
             allCategories, monthCategories, last6Months,
             topCategory: topCategory ? { name: topCategory[0], amount: topCategory[1] } : null,
             budget: user.budget || 0
         });
     } catch (err) {
-        res.status(500).json({ error: err.message });
+        res.status(500).json({ error: 'An error occurred while loading statistics.' });
     }
 });
 
@@ -262,8 +469,10 @@ app.get('/api/stats', auth, async (req, res) => {
 app.get('/api/monthly-report', auth, async (req, res) => {
     try {
         const user = await User.findById(req.user.id);
+        if (!user) return res.status(404).json({ error: 'User not found' });
         const cm = new Date().getMonth(), cy = new Date().getFullYear();
         const monthly = user.expenses.filter(e => {
+            if (e.transactionType === 'credit') return false;
             const d = new Date(e.date);
             return d.getMonth() === cm && d.getFullYear() === cy;
         });
@@ -273,7 +482,7 @@ app.get('/api/monthly-report', auth, async (req, res) => {
         }, {});
         res.json({ total: monthly.reduce((s, e) => s + e.amount, 0), categories });
     } catch (err) {
-        res.status(500).json({ error: err.message });
+        res.status(500).json({ error: 'An error occurred while generating the monthly report.' });
     }
 });
 
@@ -281,17 +490,20 @@ app.get('/api/monthly-report', auth, async (req, res) => {
 app.get('/api/expenses/export', auth, async (req, res) => {
     try {
         const user = await User.findById(req.user.id);
+        if (!user) return res.status(404).json({ error: 'User not found' });
         const sorted = [...user.expenses].sort((a, b) => new Date(b.date) - new Date(a.date));
         const csv = [
-            'Date,Category,Amount (INR),Description',
-            ...sorted.map(e =>
-                `${new Date(e.date).toLocaleDateString('en-IN')},${e.category},${e.amount},"${(e.description || '').replace(/"/g, '""')}"`)
+            ['Date', 'Category', 'Amount (INR)', 'Transaction Type', 'Merchant', 'Description'].map(csvCell).join(','),
+            ...sorted.map(e => [
+                new Date(e.date).toLocaleDateString('en-IN'), e.category, e.amount,
+                e.transactionType, e.merchant, e.description
+            ].map(csvCell).join(','))
         ].join('\n');
-        res.setHeader('Content-Type', 'text/csv');
+        res.setHeader('Content-Type', 'text/csv; charset=utf-8');
         res.setHeader('Content-Disposition', `attachment; filename="expenses-${new Date().toISOString().slice(0,10)}.csv"`);
         res.send(csv);
     } catch (err) {
-        res.status(500).json({ error: err.message });
+        res.status(500).json({ error: 'An error occurred while exporting expenses.' });
     }
 });
 
@@ -299,9 +511,10 @@ app.get('/api/expenses/export', auth, async (req, res) => {
 app.get('/api/budget', auth, async (req, res) => {
     try {
         const user = await User.findById(req.user.id);
+        if (!user) return res.status(404).json({ error: 'User not found' });
         res.json({ budget: user.budget || 0 });
     } catch (err) {
-        res.status(500).json({ error: err.message });
+        res.status(500).json({ error: 'An error occurred while fetching the budget.' });
     }
 });
 
@@ -309,17 +522,19 @@ app.get('/api/budget', auth, async (req, res) => {
 app.post('/api/budget', auth, async (req, res) => {
     try {
         const { budget } = req.body;
-        if (budget === undefined || isNaN(budget))
+        const parsedBudget = parseAmount(budget, true);
+        if (parsedBudget === null || parsedBudget > 1_000_000_000_000)
             return res.status(400).json({ error: 'Valid budget amount required' });
-        await User.findByIdAndUpdate(req.user.id, { budget: parseFloat(budget) });
-        res.json({ budget: parseFloat(budget), message: 'Budget updated' });
+        const user = await User.findByIdAndUpdate(req.user.id, { $set: { budget: parsedBudget } }, { new: true });
+        if (!user) return res.status(404).json({ error: 'User not found' });
+        res.json({ budget: parsedBudget, message: 'Budget updated' });
     } catch (err) {
-        res.status(500).json({ error: err.message });
+        res.status(500).json({ error: 'An error occurred while updating the budget.' });
     }
 });
 
 // ── AI SMS Parse ──────────────────────────────────────────────────────────────
-app.post('/api/parse-sms', auth, async (req, res) => {
+app.post('/api/parse-sms', auth, aiRateLimit, async (req, res) => {
     const sms = req.body.sms || req.body.message;
     if (!sms || typeof sms !== 'string' || !sms.trim()) {
         return res.status(400).json({ error: 'Please paste an SMS first.' });
@@ -335,7 +550,7 @@ app.post('/api/parse-sms', auth, async (req, res) => {
 
         const response = await fetch(aiSmsUrl, {
             method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
+            headers: { 'Content-Type': 'application/json', ...aiServiceHeaders() },
             body: JSON.stringify({ sms: sms.trim() }),
             signal: controller.signal
         });
@@ -343,8 +558,10 @@ app.post('/api/parse-sms', auth, async (req, res) => {
 
         if (!response.ok) {
             const errData = await response.json().catch(() => ({}));
-            return res.status(response.status).json({
-                error: errData.detail || '⚠️ Could not detect a valid transaction. Please check the SMS.'
+            return res.status(aiErrorStatus(response.status)).json({
+                error: response.status >= 400 && response.status < 500 && response.status !== 401 && response.status !== 403
+                    ? (errData.detail || '⚠️ Could not detect a valid transaction. Please check the SMS.')
+                    : '⚠️ AI service is temporarily unavailable.'
             });
         }
 
@@ -360,11 +577,13 @@ app.post('/api/parse-sms', auth, async (req, res) => {
         // Duplicate protection check
         const user = await User.findById(req.user.id);
         const existingExpenses = user ? user.expenses : [];
+        const rawSnippet = typeof data.rawText === 'string' ? data.rawText.substring(0, 30) : '';
         const isDuplicate = existingExpenses.some(e => {
             const sameAmount = Math.abs(e.amount - data.amount) < 0.01;
             const sameMerchant = data.merchant && e.merchant && e.merchant.toLowerCase() === data.merchant.toLowerCase();
-            const sameDate = e.date && new Date(e.date).toISOString().slice(0, 10) === data.date;
-            const sameRaw = e.description && e.description.includes(data.rawText.substring(0, 30));
+            const expDate = e.date ? new Date(e.date) : null;
+            const sameDate = expDate && !Number.isNaN(expDate.getTime()) && expDate.toISOString().slice(0, 10) === data.date;
+            const sameRaw = rawSnippet && e.description && e.description.includes(rawSnippet);
             return (sameAmount && sameMerchant && sameDate) || (sameAmount && sameRaw);
         });
 
@@ -374,7 +593,7 @@ app.post('/api/parse-sms', auth, async (req, res) => {
             duplicateWarning: isDuplicate ? '⚠️ This transaction may already exist.' : null
         });
     } catch (err) {
-        console.error('AI SMS Parse Error:', err.message);
+        console.error('AI SMS Parse Error:', err.name || 'RequestError');
         return res.status(503).json({
             error: '⚠️ AI service unavailable. Please make sure the Python AI service is running.'
         });
@@ -382,20 +601,20 @@ app.post('/api/parse-sms', auth, async (req, res) => {
 });
 
 // ── Real AI Categorize (FastAPI ML Service) ──────────────────────────────────
-app.post('/api/ai/categorize-expense', auth, async (req, res) => {
+app.post('/api/ai/categorize-expense', auth, aiRateLimit, async (req, res) => {
     const input = req.body.description || req.body.text || req.body.message;
-    if (!input || typeof input !== 'string' || !input.trim()) {
-        return res.status(400).json({ error: 'Description or expense text is required' });
+    if (typeof input !== 'string' || !input.trim() || input.length > 5000) {
+        return res.status(400).json({ error: 'Description or expense text must contain 1 to 5000 characters.' });
     }
 
     try {
-        const aiServiceUrl = process.env.AI_SERVICE_URL || 'http://localhost:8000/predict';
+        const aiServiceUrl = process.env.AI_SERVICE_URL || 'http://127.0.0.1:8000/predict';
         const controller = new AbortController();
         const timeoutId = setTimeout(() => controller.abort(), 5000);
 
         const response = await fetch(aiServiceUrl, {
             method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
+            headers: { 'Content-Type': 'application/json', ...aiServiceHeaders() },
             body: JSON.stringify({ text: input.trim() }),
             signal: controller.signal
         });
@@ -403,8 +622,10 @@ app.post('/api/ai/categorize-expense', auth, async (req, res) => {
 
         if (!response.ok) {
             const errData = await response.json().catch(() => ({}));
-            return res.status(response.status).json({
-                error: errData.detail || 'AI service prediction failed.'
+            return res.status(aiErrorStatus(response.status)).json({
+                error: response.status >= 400 && response.status < 500 && response.status !== 401 && response.status !== 403
+                    ? (errData.detail || 'AI service prediction failed.')
+                    : 'AI service prediction is currently unavailable.'
             });
         }
 
@@ -416,7 +637,7 @@ app.post('/api/ai/categorize-expense', auth, async (req, res) => {
             confidence: data.confidence || 0.80
         });
     } catch (err) {
-        console.error('AI Service connection error:', err.message);
+        console.error('AI Service connection error:', err.name || 'RequestError');
         return res.status(503).json({
             error: '⚠️ AI service is unavailable. Please make sure the Python AI service is running on port 8000.'
         });
@@ -424,10 +645,11 @@ app.post('/api/ai/categorize-expense', auth, async (req, res) => {
 });
 
 // ── AI Anomaly Detection (Isolation Forest Service) ───────────────────────────
-app.get('/api/ai/anomalies', auth, async (req, res) => {
+app.get('/api/ai/anomalies', auth, aiRateLimit, async (req, res) => {
     try {
         const user = await User.findById(req.user.id);
-        const expenses = user ? user.expenses : [];
+        if (!user) return res.status(404).json({ error: 'User not found' });
+        const expenses = user.expenses.filter(expense => expense.transactionType !== 'credit');
 
         if (!expenses || expenses.length < 10) {
             return res.json({
@@ -454,7 +676,7 @@ app.get('/api/ai/anomalies', auth, async (req, res) => {
 
         const response = await fetch(aiAnomalyUrl, {
             method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
+            headers: { 'Content-Type': 'application/json', ...aiServiceHeaders() },
             body: JSON.stringify({ expenses: formattedExpenses }),
             signal: controller.signal
         });
@@ -462,15 +684,17 @@ app.get('/api/ai/anomalies', auth, async (req, res) => {
 
         if (!response.ok) {
             const errData = await response.json().catch(() => ({}));
-            return res.status(response.status).json({
-                error: errData.detail || '⚠️ AI spending analysis is currently unavailable.'
+            return res.status(aiErrorStatus(response.status)).json({
+                error: response.status >= 400 && response.status < 500 && response.status !== 401 && response.status !== 403
+                    ? (errData.detail || '⚠️ AI spending analysis is currently unavailable.')
+                    : '⚠️ AI spending analysis is currently unavailable.'
             });
         }
 
         const data = await response.json();
         return res.json(data);
     } catch (err) {
-        console.error('AI Anomaly Detection Error:', err.message);
+        console.error('AI Anomaly Detection Error:', err.name || 'RequestError');
         return res.status(503).json({
             error: '⚠️ AI spending analysis is currently unavailable. Please make sure the Python AI service is running.'
         });
@@ -478,10 +702,11 @@ app.get('/api/ai/anomalies', auth, async (req, res) => {
 });
 
 // ── AI Spending Prediction (Linear Regression Service) ────────────────────────
-app.get('/api/ai/spending-forecast', auth, async (req, res) => {
+app.get('/api/ai/spending-forecast', auth, aiRateLimit, async (req, res) => {
     try {
         const user = await User.findById(req.user.id);
-        const expenses = user ? user.expenses : [];
+        if (!user) return res.status(404).json({ error: 'User not found' });
+        const expenses = user.expenses.filter(expense => expense.transactionType !== 'credit');
 
         if (!expenses || expenses.length === 0) {
             return res.json({
@@ -529,7 +754,7 @@ app.get('/api/ai/spending-forecast', auth, async (req, res) => {
 
         const response = await fetch(aiForecastUrl, {
             method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
+            headers: { 'Content-Type': 'application/json', ...aiServiceHeaders() },
             body: JSON.stringify({
                 monthly_spending: monthlySpending,
                 category_monthly: categoryMonthly
@@ -540,15 +765,17 @@ app.get('/api/ai/spending-forecast', auth, async (req, res) => {
 
         if (!response.ok) {
             const errData = await response.json().catch(() => ({}));
-            return res.status(response.status).json({
-                error: errData.detail || '⚠️ AI spending forecast is currently unavailable.'
+            return res.status(aiErrorStatus(response.status)).json({
+                error: response.status >= 400 && response.status < 500 && response.status !== 401 && response.status !== 403
+                    ? (errData.detail || '⚠️ AI spending forecast is currently unavailable.')
+                    : '⚠️ AI spending forecast is currently unavailable.'
             });
         }
 
         const data = await response.json();
         return res.json(data);
     } catch (err) {
-        console.error('AI Spending Forecast Error:', err.message);
+        console.error('AI Spending Forecast Error:', err.name || 'RequestError');
         return res.status(503).json({
             error: '⚠️ AI spending forecast is currently unavailable. Please make sure the Python AI service is running.'
         });
@@ -556,10 +783,11 @@ app.get('/api/ai/spending-forecast', auth, async (req, res) => {
 });
 
 // ── AI Financial Insights Engine (Phase 5) ────────────────────────────────────
-app.get('/api/ai/insights', auth, async (req, res) => {
+app.get('/api/ai/insights', auth, aiRateLimit, async (req, res) => {
     try {
         const user = await User.findById(req.user.id);
-        const expenses = user ? user.expenses : [];
+        if (!user) return res.status(404).json({ error: 'User not found' });
+        const expenses = user.expenses.filter(expense => expense.transactionType !== 'credit');
 
         if (!expenses || expenses.length < 2) {
             return res.json({
@@ -618,18 +846,14 @@ app.get('/api/ai/insights', auth, async (req, res) => {
                     description: e.description || ''
                 }));
                 const aiAnomalyUrl = process.env.AI_ANOMALY_URL || 'http://127.0.0.1:8000/detect-anomalies';
-                const anomalyResp = await fetch(aiAnomalyUrl, {
-                    method: 'POST',
-                    headers: { 'Content-Type': 'application/json' },
-                    body: JSON.stringify({ expenses: formattedExps })
-                });
+                const anomalyResp = await fetchAiService(aiAnomalyUrl, { expenses: formattedExps });
                 if (anomalyResp.ok) {
                     const anomalyData = await anomalyResp.json();
                     anomalies = anomalyData.anomalies || [];
                 }
             }
         } catch (e) {
-            console.warn('Phase 3 anomaly fetch warning:', e.message);
+            console.warn('Phase 3 anomaly fetch warning:', e.name || 'RequestError');
         }
 
         // 2. Fetch Phase 4 Forecast
@@ -644,17 +868,16 @@ app.get('/api/ai/insights', auth, async (req, res) => {
                 });
 
                 const aiForecastUrl = process.env.AI_FORECAST_URL || 'http://127.0.0.1:8000/predict-spending';
-                const forecastResp = await fetch(aiForecastUrl, {
-                    method: 'POST',
-                    headers: { 'Content-Type': 'application/json' },
-                    body: JSON.stringify({ monthly_spending: monthlySpending, category_monthly: categoryMonthly })
+                const forecastResp = await fetchAiService(aiForecastUrl, {
+                    monthly_spending: monthlySpending,
+                    category_monthly: categoryMonthly
                 });
                 if (forecastResp.ok) {
                     forecast = await forecastResp.json();
                 }
             }
         } catch (e) {
-            console.warn('Phase 4 forecast fetch warning:', e.message);
+            console.warn('Phase 4 forecast fetch warning:', e.name || 'RequestError');
         }
 
         // 3. Call Phase 5 Insight Engine
@@ -664,11 +887,11 @@ app.get('/api/ai/insights', auth, async (req, res) => {
 
         const response = await fetch(aiInsightUrl, {
             method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
+            headers: { 'Content-Type': 'application/json', ...aiServiceHeaders() },
             body: JSON.stringify({
                 monthlySummary: { current: currentMonthlyTotal, average: Math.round(avgMonthlyTotal) },
-                categorySummary,
-                anomalies,
+                categorySummary: categorySummary.slice(0, 100),
+                anomalies: anomalies.slice(0, 10),
                 forecast
             }),
             signal: controller.signal
@@ -677,15 +900,17 @@ app.get('/api/ai/insights', auth, async (req, res) => {
 
         if (!response.ok) {
             const errData = await response.json().catch(() => ({}));
-            return res.status(response.status).json({
-                error: errData.detail || '⚠️ AI financial insights are currently unavailable.'
+            return res.status(aiErrorStatus(response.status)).json({
+                error: response.status >= 400 && response.status < 500 && response.status !== 401 && response.status !== 403
+                    ? (errData.detail || '⚠️ AI financial insights are currently unavailable.')
+                    : '⚠️ AI financial insights are currently unavailable.'
             });
         }
 
         const data = await response.json();
         return res.json(data);
     } catch (err) {
-        console.error('AI Insights Error:', err.message);
+        console.error('AI Insights Error:', err.name || 'RequestError');
         return res.status(503).json({
             error: '⚠️ AI financial insights are currently unavailable. Please make sure the Python AI service is running.'
         });
@@ -693,18 +918,17 @@ app.get('/api/ai/insights', auth, async (req, res) => {
 });
 
 // ── AI Categorize (Gemini + smart fallback) ───────────────────────────────────
-app.post('/api/ai-categorize', auth, async (req, res) => {
+app.post('/api/ai-categorize', auth, aiRateLimit, async (req, res) => {
     const { description } = req.body;
-    if (!description) return res.status(400).json({ error: 'Description is required' });
+    if (typeof description !== 'string' || !description.trim() || description.length > 5000) {
+        return res.status(400).json({ error: 'A description between 1 and 5000 characters is required.' });
+    }
+    const cleanDescription = description.trim();
 
     // Forward to ML service if available
     try {
-        const aiServiceUrl = process.env.AI_SERVICE_URL || 'http://localhost:8000/predict';
-        const r = await fetch(aiServiceUrl, {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ text: description.trim() })
-        });
+        const aiServiceUrl = process.env.AI_SERVICE_URL || 'http://127.0.0.1:8000/predict';
+        const r = await fetchAiService(aiServiceUrl, { text: cleanDescription });
         if (r.ok) {
             const data = await r.json();
             return res.json({
@@ -726,18 +950,18 @@ app.post('/api/ai-categorize', auth, async (req, res) => {
         try {
             const { GoogleGenerativeAI } = require('@google/generative-ai');
             const genAI = new GoogleGenerativeAI(geminiKey);
-            const model = genAI.getGenerativeModel({ model: 'gemini-1.5-flash' });
-            const prompt = `Categorize this expense into exactly ONE of: ${CATEGORIES.join(', ')}.\nExpense: "${description}"\nReply with ONLY the category name.`;
+            const model = genAI.getGenerativeModel({ model: process.env.GEMINI_MODEL || 'gemini-2.5-flash' });
+            const prompt = `Categorize this expense into exactly ONE of: ${CATEGORIES.join(', ')}.\nExpense: "${cleanDescription}"\nReply with ONLY the category name.`;
             const result = await model.generateContent(prompt);
             const cat    = result.response.text().trim();
             return res.json({ category: CATEGORIES.includes(cat) ? cat : 'Other', source: 'gemini-ai' });
         } catch (err) {
-            console.error('Gemini error:', err.message);
+            console.error('Gemini error:', err.name || 'RequestError');
         }
     }
 
     // Smart keyword fallback
-    const text = description.toLowerCase();
+    const text = cleanDescription.toLowerCase();
     const map = {
         'Food & Dining': ['food','restaurant','cafe','coffee','swiggy','zomato','pizza','burger','dinner','lunch','breakfast','grocery','dmart','bigbasket','blinkit','groceries'],
         'Transport':     ['uber','ola','taxi','auto','bus','metro','train','flight','petrol','fuel','parking','toll','rapido','cab'],
@@ -756,21 +980,73 @@ app.post('/api/ai-categorize', auth, async (req, res) => {
     res.json({ category: 'Other', source: 'default' });
 });
 
-// ── Page routes ───────────────────────────────────────────────────────────────
+// ── Health check ──────────────────────────────────────────────────────────────
+function healthHandler(req, res) {
+    const dbConnected = mongoose.connection.readyState === 1;
+    res.status(dbConnected ? 200 : 503).json({
+        status: dbConnected ? 'ok' : 'degraded',
+        db: dbConnected ? 'connected' : 'disconnected'
+    });
+}
+app.get('/health', healthHandler);
+app.get('/api/health', healthHandler);
+
+// ── Explicit public files ─────────────────────────────────────────────────────
+app.get('/dashboard.css', (req, res) => res.sendFile(path.join(__dirname, 'dashboard.css')));
+app.get('/dashboard.js', (req, res) => res.sendFile(path.join(__dirname, 'dashboard.js')));
 app.get('/dashboard', (req, res) => res.sendFile(path.join(__dirname, 'dashboard.html')));
-app.get('/',          (req, res) => res.sendFile(path.join(__dirname, 'index.html')));
+app.get('/', (req, res) => res.sendFile(path.join(__dirname, 'index.html')));
 
-// ── DB connection ─────────────────────────────────────────────────────────────
-const MONGODB_URI = process.env.MONGODB_URI || 'mongodb://localhost:27017/expenseTracker';
-mongoose.connect(MONGODB_URI, { useNewUrlParser: true, useUnifiedTopology: true })
-    .then(() => console.log('✅ MongoDB connected:', MONGODB_URI))
-    .catch(err => console.error('❌ MongoDB error:', err.message));
-
-// ── Start server ──────────────────────────────────────────────────────────────
-const PORT = process.env.PORT || 3000;
-app.listen(PORT, () => {
-    console.log(`🚀 Server:    http://localhost:${PORT}`);
-    console.log(`📊 Dashboard: http://localhost:${PORT}/dashboard`);
+app.use((err, req, res, next) => {
+    if (res.headersSent) return next(err);
+    const status = err.status === 413 ? 413 : err.type === 'entity.parse.failed' ? 400 : 500;
+    if (status === 500) console.error('Request failed:', err.name || 'RequestError');
+    res.status(status).json({
+        error: status === 413 ? 'Request body is too large.' :
+            status === 400 ? 'Malformed JSON request.' : 'An unexpected server error occurred.'
+    });
 });
 
+// ── Start server ──────────────────────────────────────────────────────────────
+async function start() {
+    const jwtSecret = (process.env.JWT_SECRET || '').trim();
+    if (!jwtSecret || jwtSecret.startsWith('your_') || jwtSecret.length < 16) {
+        if (process.env.NODE_ENV === 'production') {
+            throw new Error('JWT_SECRET must be configured with at least 16 characters in production.');
+        }
+        console.warn('WARNING: JWT_SECRET is missing, short, or using a placeholder value.');
+    }
+
+    const mongoUri = process.env.MONGODB_URI || 'mongodb://localhost:27017/expenseTracker';
+    try {
+        await mongoose.connect(mongoUri);
+    } catch (err) {
+        console.error('MongoDB connection failed:', err.name || 'DatabaseError');
+        throw err;
+    }
+
+    const port = Number(process.env.PORT || 3000);
+    if (!Number.isInteger(port) || port < 1 || port > 65535) {
+        throw new Error('PORT must be an integer between 1 and 65535.');
+    }
+
+    return app.listen(port, () => {
+        console.log(`🚀 Server listening on port ${port}`);
+    });
+}
+
+if (require.main === module) {
+    start().then(server => {
+        const shutdown = () => {
+            server.close(() => {
+                mongoose.connection.close(false).then(() => process.exit(0)).catch(() => process.exit(1));
+            });
+        };
+        process.on('SIGINT', shutdown);
+        process.on('SIGTERM', shutdown);
+    }).catch(() => { process.exitCode = 1; });
+}
+
 module.exports = app;
+module.exports.User = User;
+module.exports.start = start;

@@ -14,12 +14,16 @@ const CATEGORIES = [
 ];
 
 const CAT_COLORS = {
+    'Food':          '#f59e0b',
     'Food & Dining': '#f59e0b',
     'Transport':     '#3b82f6',
+    'Travel':        '#3b82f6',
     'Shopping':      '#ec4899',
     'Entertainment': '#8b5cf6',
     'Health':        '#10b981',
+    'Healthcare':    '#10b981',
     'Utilities':     '#06b6d4',
+    'Bills':         '#06b6d4',
     'Education':     '#6366f1',
     'Housing':       '#f97316',
     'Subscriptions': '#14b8a6',
@@ -27,12 +31,16 @@ const CAT_COLORS = {
 };
 
 const CAT_ICONS = {
+    'Food':          '🍔',
     'Food & Dining': '🍔',
     'Transport':     '🚗',
+    'Travel':        '✈️',
     'Shopping':      '🛍️',
     'Entertainment': '🎮',
     'Health':        '💊',
+    'Healthcare':    '💊',
     'Utilities':     '⚡',
+    'Bills':         '⚡',
     'Education':     '📚',
     'Housing':       '🏠',
     'Subscriptions': '📱',
@@ -51,36 +59,36 @@ const state = {
 };
 
 // ─── AUTH GUARD ───────────────────────────────────────────────────────────────
-const token    = localStorage.getItem('token');
-const username = localStorage.getItem('username') || 'User';
-if (!token) { window.location.href = '/'; }
+localStorage.removeItem('token');
+let username = localStorage.getItem('username') || 'User';
 
 // ─── API HELPERS ──────────────────────────────────────────────────────────────
-async function apiGet(path) {
-    const r = await fetch(API_URL + path, { headers: { Authorization: 'Bearer ' + token } });
-    if (r.status === 401 || r.status === 403) { logout(); throw new Error('Session expired'); }
-    return r.json();
-}
-async function apiPost(path, data) {
-    const r = await fetch(API_URL + path, {
-        method: 'POST',
-        headers: { Authorization: 'Bearer ' + token, 'Content-Type': 'application/json' },
-        body: JSON.stringify(data)
+async function apiRequest(path, options = {}) {
+    const response = await fetch(API_URL + path, {
+        ...options,
+        credentials: 'same-origin',
+        headers: {
+            ...(options.body ? { 'Content-Type': 'application/json' } : {}),
+            ...options.headers
+        }
     });
-    if (r.status === 401 || r.status === 403) { logout(); throw new Error('Session expired'); }
-    return r.json();
+    const result = await response.json().catch(() => ({}));
+    if (response.status === 401 || response.status === 403) {
+        logout();
+        throw new Error('Session expired');
+    }
+    if (!response.ok) throw new Error(result.error || result.detail || 'Request failed');
+    return result;
 }
-async function apiPut(path, data) {
-    const r = await fetch(API_URL + path, {
-        method: 'PUT',
-        headers: { Authorization: 'Bearer ' + token, 'Content-Type': 'application/json' },
-        body: JSON.stringify(data)
-    });
-    return r.json();
-}
-async function apiDelete(path) {
-    const r = await fetch(API_URL + path, { method: 'DELETE', headers: { Authorization: 'Bearer ' + token } });
-    return r.json();
+const apiGet = path => apiRequest(path);
+const apiPost = (path, data) => apiRequest(path, { method: 'POST', body: JSON.stringify(data) });
+const apiPut = (path, data) => apiRequest(path, { method: 'PUT', body: JSON.stringify(data) });
+const apiDelete = path => apiRequest(path, { method: 'DELETE' });
+
+function escapeHtml(value) {
+    return String(value ?? '').replace(/[&<>"']/g, character => ({
+        '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'
+    })[character]);
 }
 
 // ─── TOAST ────────────────────────────────────────────────────────────────────
@@ -88,7 +96,7 @@ function toast(msg, type = 'info', duration = 3000) {
     const icons = { success: '✅', error: '❌', info: 'ℹ️' };
     const el = document.createElement('div');
     el.className = `toast toast-${type}`;
-    el.innerHTML = `<span class="toast-icon">${icons[type] || icons.info}</span><span>${msg}</span>`;
+    el.innerHTML = `<span class="toast-icon">${icons[type] || icons.info}</span><span>${escapeHtml(msg)}</span>`;
     document.getElementById('toast-container').appendChild(el);
     setTimeout(() => {
         el.classList.add('removing');
@@ -115,10 +123,37 @@ function navigate(section) {
 
     // Lazy render reports when visited
     if (section === 'reports' && state.stats) renderReports(state.stats);
+
+    closeMobileSidebar();
+}
+
+function toggleMobileSidebar() {
+    const sidebar = document.getElementById('sidebar');
+    const backdrop = document.getElementById('sidebar-backdrop');
+    if (!sidebar) return;
+    const isOpen = sidebar.classList.toggle('open');
+    if (backdrop) backdrop.classList.toggle('hidden', !isOpen);
+}
+
+function closeMobileSidebar() {
+    const sidebar = document.getElementById('sidebar');
+    const backdrop = document.getElementById('sidebar-backdrop');
+    if (sidebar) sidebar.classList.remove('open');
+    if (backdrop) backdrop.classList.add('hidden');
 }
 
 // ─── INIT ─────────────────────────────────────────────────────────────────────
 async function init() {
+    try {
+        const session = await apiGet('/api/session');
+        if (session && session.username) {
+            username = session.username;
+            localStorage.setItem('username', username);
+        }
+    } catch (err) {
+        return;
+    }
+
     // User display
     document.getElementById('sidebar-username').textContent = username;
     document.getElementById('user-avatar-text').textContent = username.charAt(0).toUpperCase();
@@ -143,6 +178,10 @@ async function loadStats() {
         renderPieChart(stats.allCategories);
         renderBarChart(stats.last6Months);
         renderBudgetSection(stats);
+        const reportsSec = document.getElementById('section-reports');
+        if (reportsSec && reportsSec.classList.contains('active')) {
+            renderReports(stats);
+        }
     } catch (err) { console.error('Stats error:', err); }
 }
 
@@ -151,8 +190,14 @@ async function loadExpenses() {
         const expenses = await apiGet('/api/expenses');
         state.expenses = expenses;
         renderRecentTransactions(expenses.slice(0, 8));
-        renderFullTransactions(expenses);
+        const q = (document.getElementById('search-input')?.value || '').toLowerCase();
+        const cat = document.getElementById('filter-category')?.value || '';
+        filterTransactions(q, cat);
     } catch (err) { console.error('Expenses error:', err); }
+}
+
+function refreshAiAnalytics() {
+    return Promise.all([loadAnomalies(), loadForecast(), loadInsights()]);
 }
 
 // ─── ANOMALY DETECTION (ISOLATION FOREST) ─────────────────────────────────────
@@ -169,7 +214,7 @@ async function loadAnomalies() {
                     <span style="font-size:1.5rem">ℹ️</span>
                     <div>
                         <strong style="color:#e0e7ff;font-size:0.92rem">Not enough spending history yet</strong>
-                        <div style="font-size:0.83rem;margin-top:2px;color:var(--text2)">${res.message || 'Add more expenses (at least 10) to enable AI unusual spending detection.'}</div>
+                        <div style="font-size:0.83rem;margin-top:2px;color:var(--text2)">${escapeHtml(res.message || 'Add more expenses (at least 10) to enable AI unusual spending detection.')}</div>
                     </div>
                 </div>
             `;
@@ -179,7 +224,7 @@ async function loadAnomalies() {
         if (res.error) {
             container.innerHTML = `
                 <div style="background:rgba(239,68,68,0.1);border:1px solid rgba(239,68,68,0.25);border-radius:10px;padding:12px;color:#fca5a5;font-size:0.86rem">
-                    ${res.error}
+                    ${escapeHtml(res.error)}
                 </div>
             `;
             return;
@@ -208,16 +253,16 @@ async function loadAnomalies() {
             <div style="background:rgba(30,41,59,0.7);border:1px solid rgba(239,68,68,0.3);border-radius:10px;padding:14px;display:flex;flex-direction:column;gap:8px">
                 <div style="display:flex;justify-content:space-between;align-items:center">
                     <div style="display:flex;align-items:center;gap:8px">
-                        <strong style="color:var(--text);font-size:0.95rem">${item.merchant || item.category}</strong>
-                        <span style="font-size:0.82rem;color:var(--text3)">(${item.category})</span>
+                        <strong style="color:var(--text);font-size:0.95rem">${escapeHtml(item.merchant || item.category)}</strong>
+                        <span style="font-size:0.82rem;color:var(--text3)">(${escapeHtml(item.category)})</span>
                     </div>
                     <div style="display:flex;align-items:center;gap:8px">
-                        <strong style="color:#ef4444;font-size:1.05rem">₹${fmt(item.amount)}</strong>
+                        <strong style="color:#ef4444;font-size:1.05rem">₹${escapeHtml(fmt(item.amount))}</strong>
                         ${sevBadgeMap[item.severity] || sevBadgeMap.medium}
                     </div>
                 </div>
                 <div style="font-size:0.85rem;color:var(--text2);line-height:1.4;background:rgba(15,23,42,0.6);padding:8px 12px;border-radius:6px;border-left:3px solid #ef4444">
-                    💡 <strong>AI Analysis:</strong> ${item.reason}
+                    💡 <strong>AI Analysis:</strong> ${escapeHtml(item.reason)}
                 </div>
             </div>
         `).join('');
@@ -245,7 +290,7 @@ async function loadInsights() {
                     <span style="font-size:1.5rem">ℹ️</span>
                     <div>
                         <strong style="color:#e0e7ff;font-size:0.92rem">Keep tracking your expenses</strong>
-                        <div style="font-size:0.83rem;margin-top:2px;color:var(--text2)">${res.message || 'AI financial insights will become more useful as you add more spending history.'}</div>
+                        <div style="font-size:0.83rem;margin-top:2px;color:var(--text2)">${escapeHtml(res.message || 'AI financial insights will become more useful as you add more spending history.')}</div>
                     </div>
                 </div>
             `;
@@ -255,7 +300,7 @@ async function loadInsights() {
         if (res.error) {
             container.innerHTML = `
                 <div style="background:rgba(239,68,68,0.1);border:1px solid rgba(239,68,68,0.25);border-radius:10px;padding:12px;color:#fca5a5;font-size:0.86rem">
-                    ${res.error}
+                    ${escapeHtml(res.error)}
                 </div>
             `;
             return;
@@ -286,14 +331,14 @@ async function loadInsights() {
             return `
                 <div style="background:${st.bg};border:1px solid ${st.border};border-radius:10px;padding:14px;display:flex;flex-direction:column;gap:8px">
                     <div style="display:flex;justify-content:space-between;align-items:center">
-                        <strong style="color:var(--text);font-size:0.96rem">${item.title}</strong>
+                        <strong style="color:var(--text);font-size:0.96rem">${escapeHtml(item.title)}</strong>
                         <span style="background:${st.badgeBg};color:${st.badgeClr};font-size:0.75rem;font-weight:700;padding:2px 8px;border-radius:10px">${st.badgeText}</span>
                     </div>
                     <div style="font-size:0.86rem;color:var(--text2);line-height:1.4">
-                        ${item.message}
+                        ${escapeHtml(item.message)}
                     </div>
                     <div style="font-size:0.84rem;color:var(--text);background:rgba(15,23,42,0.6);padding:8px 12px;border-radius:6px;border-left:3px solid ${st.badgeClr}">
-                        💡 <strong>Recommendation:</strong> ${item.recommendation}
+                        💡 <strong>Recommendation:</strong> ${escapeHtml(item.recommendation)}
                     </div>
                 </div>
             `;
@@ -322,7 +367,7 @@ async function loadForecast() {
                     <span style="font-size:1.5rem">ℹ️</span>
                     <div>
                         <strong style="color:#e0e7ff;font-size:0.92rem">Not enough historical data to generate forecast</strong>
-                        <div style="font-size:0.83rem;margin-top:2px;color:var(--text2)">${res.message || 'Add at least 3 months of historical expenses to generate a reliable spending forecast.'}</div>
+                        <div style="font-size:0.83rem;margin-top:2px;color:var(--text2)">${escapeHtml(res.message || 'Add at least 3 months of historical expenses to generate a reliable spending forecast.')}</div>
                     </div>
                 </div>
             `;
@@ -332,7 +377,7 @@ async function loadForecast() {
         if (res.error) {
             container.innerHTML = `
                 <div style="background:rgba(239,68,68,0.1);border:1px solid rgba(239,68,68,0.25);border-radius:10px;padding:12px;color:#fca5a5;font-size:0.86rem">
-                    ${res.error}
+                    ${escapeHtml(res.error)}
                 </div>
             `;
             return;
@@ -347,12 +392,12 @@ async function loadForecast() {
         const fc = res.forecast || {};
         const catForecastsHtml = (res.categoryForecasts && res.categoryForecasts.length > 0) ? `
             <div style="margin-top:14px;background:rgba(15,23,42,0.6);border:1px solid rgba(255,255,255,0.08);border-radius:10px;padding:12px">
-                <div style="font-size:0.85rem;font-weight:700;color:#a5b4fc;margin-bottom:8px">📊 Expected Category Breakdown (${fc.month || 'Next Month'})</div>
+                <div style="font-size:0.85rem;font-weight:700;color:#a5b4fc;margin-bottom:8px">📊 Expected Category Breakdown (${escapeHtml(fc.month || 'Next Month')})</div>
                 <div style="display:grid;grid-template-columns:repeat(auto-fill, minmax(150px, 1fr));gap:8px;font-size:0.82rem">
                     ${res.categoryForecasts.map(c => `
                         <div style="background:rgba(30,41,59,0.8);padding:8px 10px;border-radius:6px;display:flex;justify-content:space-between;align-items:center">
-                            <span style="color:var(--text2)">${CAT_ICONS[c.category]||''} ${c.category}:</span>
-                            <strong style="color:var(--text)">₹${fmt(c.predictedAmount)}</strong>
+                            <span style="color:var(--text2)">${CAT_ICONS[c.category]||''} ${escapeHtml(c.category)}:</span>
+                            <strong style="color:var(--text)">₹${escapeHtml(fmt(c.predictedAmount))}</strong>
                         </div>
                     `).join('')}
                 </div>
@@ -362,19 +407,19 @@ async function loadForecast() {
         container.innerHTML = `
             <div style="display:grid;grid-template-columns:1fr 1fr;gap:16px;align-items:stretch">
                 <div style="background:rgba(30,41,59,0.8);border:1px solid rgba(99,102,241,0.25);border-radius:12px;padding:16px">
-                    <div style="font-size:0.82rem;color:var(--text3);text-transform:uppercase;letter-spacing:0.5px">Next Month Estimated Spending (${fc.month || 'Next Month'})</div>
-                    <div style="font-size:2rem;font-weight:800;color:#818cf8;margin:6px 0">₹${fmt(fc.predictedAmount || 0)}</div>
+                    <div style="font-size:0.82rem;color:var(--text3);text-transform:uppercase;letter-spacing:0.5px">Next Month Estimated Spending (${escapeHtml(fc.month || 'Next Month')})</div>
+                    <div style="font-size:2rem;font-weight:800;color:#818cf8;margin:6px 0">₹${escapeHtml(fmt(fc.predictedAmount || 0))}</div>
                     <div style="font-size:0.85rem;margin-bottom:6px">${trendMap[res.trend] || trendMap.stable}</div>
                     <div style="font-size:0.82rem;color:var(--text2);line-height:1.5">
-                        Historical Average: <strong>₹${fmt(res.historicalAverage || 0)}</strong><br>
-                        Estimated Range: <strong>₹${fmt(fc.rangeMin || 0)} – ₹${fmt(fc.rangeMax || 0)}</strong>
+                        Historical Average: <strong>₹${escapeHtml(fmt(res.historicalAverage || 0))}</strong><br>
+                        Estimated Range: <strong>₹${escapeHtml(fmt(fc.rangeMin || 0))} – ₹${escapeHtml(fmt(fc.rangeMax || 0))}</strong>
                     </div>
                 </div>
 
                 <div style="background:rgba(15,23,42,0.6);border:1px solid rgba(255,255,255,0.08);border-radius:12px;padding:16px;display:flex;flex-direction:column;justify-content:center">
                     <div style="font-size:0.88rem;font-weight:700;color:#e0e7ff;margin-bottom:6px">💡 AI Forecast Analysis</div>
                     <div style="font-size:0.84rem;color:var(--text2);line-height:1.5">
-                        ${res.explanation || 'Forecast calculated using Linear Regression on monthly spending history.'}
+                        ${escapeHtml(res.explanation || 'Forecast calculated using Linear Regression on monthly spending history.')}
                     </div>
                 </div>
             </div>
@@ -400,6 +445,9 @@ function renderStats(s) {
     if (s.topCategory) {
         document.getElementById('stat-top').textContent    = (CAT_ICONS[s.topCategory.name] || '') + ' ' + s.topCategory.name;
         document.getElementById('stat-top-sub').textContent = '₹' + fmt(s.topCategory.amount) + ' spent';
+    } else {
+        document.getElementById('stat-top').textContent    = '—';
+        document.getElementById('stat-top-sub').textContent = 'highest spending';
     }
 
     if (s.budget > 0) {
@@ -423,6 +471,7 @@ function renderPieChart(categories) {
 
     if (!labels.length) {
         document.getElementById('pie-empty').classList.remove('hidden');
+        document.getElementById('pie-legend').innerHTML = '';
         return;
     }
     document.getElementById('pie-empty').classList.add('hidden');
@@ -461,8 +510,8 @@ function renderPieChart(categories) {
     leg.innerHTML = labels.map((l, i) => `
         <div class="legend-item">
             <div class="legend-dot" style="background:${colors[i]}"></div>
-            <span class="legend-name">${CAT_ICONS[l] || ''} ${l}</span>
-            <span class="legend-amount">₹${fmt(data[i])}</span>
+            <span class="legend-name">${CAT_ICONS[l] || ''} ${escapeHtml(l)}</span>
+            <span class="legend-amount">₹${escapeHtml(fmt(data[i]))}</span>
         </div>`).join('');
 }
 
@@ -515,14 +564,16 @@ function renderReports(s) {
     const mLabels = Object.keys(s.monthCategories || {});
     const mData   = Object.values(s.monthCategories || {});
     const mColors = mLabels.map(l => CAT_COLORS[l] || '#6b7280');
+    const rleg = document.getElementById('report-pie-legend');
     if (mLabels.length) {
         state.rpieChart = new Chart(rPieCtx, {
             type: 'doughnut',
             data: { labels: mLabels, datasets: [{ data: mData, backgroundColor: mColors.map(c => c + 'bb'), borderColor: mColors, borderWidth: 2 }] },
             options: { cutout: '60%', plugins: { legend: { display: false }, tooltip: { callbacks: { label: c => ` ₹${fmt(c.parsed)}` } } } }
         });
-        const rleg = document.getElementById('report-pie-legend');
-        rleg.innerHTML = mLabels.map((l, i) => `<div class="legend-item"><div class="legend-dot" style="background:${mColors[i]}"></div><span class="legend-name">${CAT_ICONS[l]||''} ${l}</span><span class="legend-amount">₹${fmt(mData[i])}</span></div>`).join('');
+        rleg.innerHTML = mLabels.map((l, i) => `<div class="legend-item"><div class="legend-dot" style="background:${mColors[i]}"></div><span class="legend-name">${CAT_ICONS[l]||''} ${escapeHtml(l)}</span><span class="legend-amount">₹${escapeHtml(fmt(mData[i]))}</span></div>`).join('');
+    } else if (rleg) {
+        rleg.innerHTML = '<div class="text-muted" style="text-align:center;padding:16px">No expenses recorded this month yet.</div>';
     }
 
     // Bar
@@ -569,9 +620,9 @@ function renderReports(s) {
         .sort((a, b) => (allCats[b] || 0) - (allCats[a] || 0))
         .map(cat => `
         <tr>
-            <td><span class="badge" style="background:${(CAT_COLORS[cat]||'#6b7280')}22;color:${CAT_COLORS[cat]||'#6b7280'};border:1px solid ${(CAT_COLORS[cat]||'#6b7280')}44">${CAT_ICONS[cat]||'💼'} ${cat}</span></td>
-            <td class="amount-cell">₹${fmt(monCats[cat] || 0)}</td>
-            <td class="amount-cell">₹${fmt(allCats[cat] || 0)}</td>
+            <td><span class="badge" style="background:${(CAT_COLORS[cat]||'#6b7280')}22;color:${CAT_COLORS[cat]||'#6b7280'};border:1px solid ${(CAT_COLORS[cat]||'#6b7280')}44">${CAT_ICONS[cat]||'💼'} ${escapeHtml(cat)}</span></td>
+            <td class="amount-cell">₹${escapeHtml(fmt(monCats[cat] || 0))}</td>
+            <td class="amount-cell">₹${escapeHtml(fmt(allCats[cat] || 0))}</td>
             <td style="color:var(--text3)">${Math.round((allCats[cat] || 0) / total * 100)}%</td>
         </tr>`).join('');
 }
@@ -587,18 +638,18 @@ function expenseRow(e, compact = false) {
     const acts = compact ? '' : `
         <td>
             <div style="display:flex;gap:6px">
-                <button class="btn btn-secondary btn-sm" onclick="openEditModal('${e._id}')">✏️</button>
-                <button class="btn btn-danger btn-sm"    onclick="deleteExpense('${e._id}')">🗑️</button>
+                <button class="btn btn-secondary btn-sm" data-expense-action="edit" data-expense-id="${escapeHtml(e._id)}" aria-label="Edit expense">✏️</button>
+                <button class="btn btn-danger btn-sm" data-expense-action="delete" data-expense-id="${escapeHtml(e._id)}" aria-label="Delete expense">🗑️</button>
             </div>
         </td>`;
     return `<tr>
-        <td class="date-cell">${date}</td>
+        <td class="date-cell">${escapeHtml(date)}</td>
         <td>
-            <span class="badge" style="background:${c}1a;color:${c};border:1px solid ${c}33">${icon} ${e.category}</span>
+            <span class="badge" style="background:${c}1a;color:${c};border:1px solid ${c}33">${icon} ${escapeHtml(e.category)}</span>
             ${typeBadge}
         </td>
-        <td class="amount-cell">${e.transactionType === 'credit' ? '+' : ''}₹${fmt(e.amount)}</td>
-        <td class="desc-cell">${e.description || '<span style="color:var(--text3)">—</span>'}</td>
+        <td class="amount-cell">${e.transactionType === 'credit' ? '+' : ''}₹${escapeHtml(fmt(e.amount))}</td>
+        <td class="desc-cell">${e.description ? escapeHtml(e.description) : '<span style="color:var(--text3)">—</span>'}</td>
         ${acts}
     </tr>`;
 }
@@ -641,11 +692,18 @@ const CAT_MAP = {
 let currentAiData = null;
 
 // ─── MODAL ────────────────────────────────────────────────────────────────────
+function setModalCategoryValue(category) {
+    const sel = document.getElementById('expense-category');
+    const hasOption = Array.from(sel.options).some(opt => opt.value === category);
+    sel.value = hasOption ? category : (CAT_MAP[category] || 'Other');
+}
+
 function openAddModal() {
     state.editingId = null;
     currentAiData = null;
     document.getElementById('modal-title').textContent = '➕ Add Expense';
     document.getElementById('expense-form').reset();
+    document.getElementById('expense-type').value = 'debit';
     document.getElementById('expense-date').value = new Date().toISOString().split('T')[0];
     const badge = document.getElementById('ai-category-badge');
     if (badge) { badge.style.display = 'none'; badge.textContent = ''; }
@@ -666,9 +724,10 @@ function openEditModal(id) {
     };
     document.getElementById('modal-title').textContent          = '✏️ Edit Expense';
     document.getElementById('expense-amount').value             = e.amount;
-    document.getElementById('expense-category').value           = e.category;
+    setModalCategoryValue(e.category);
+    document.getElementById('expense-type').value               = e.transactionType || 'debit';
     document.getElementById('expense-description').value        = e.description || '';
-    document.getElementById('expense-date').value               = new Date(e.date).toISOString().split('T')[0];
+    document.getElementById('expense-date').value               = e.date ? new Date(e.date).toISOString().split('T')[0] : '';
     const badge = document.getElementById('ai-category-badge');
     if (badge) { badge.style.display = 'none'; badge.textContent = ''; }
     const aiCard = document.getElementById('ai-analysis-card');
@@ -693,17 +752,18 @@ document.getElementById('expense-category').addEventListener('change', function(
 // Form submit
 document.getElementById('expense-form').addEventListener('submit', async function (ev) {
     ev.preventDefault();
+    const dateInput = document.getElementById('expense-date').value;
     const data = {
         amount:          parseFloat(document.getElementById('expense-amount').value),
         category:        document.getElementById('expense-category').value,
         description:     document.getElementById('expense-description').value.trim(),
         merchant:        currentAiData ? (currentAiData.merchant || '') : '',
-        transactionType: (currentAiData && currentAiData.transactionType) ? currentAiData.transactionType : 'debit',
-        aiCategorized:   Boolean(currentAiData),
-        aiConfidence:    currentAiData ? (currentAiData.confidence || 0) : 0,
-        date:            document.getElementById('expense-date').value
+        transactionType: document.getElementById('expense-type').value || 'debit',
+        aiCategorized:   Boolean(currentAiData && currentAiData.confidence),
+        aiConfidence:    currentAiData ? (currentAiData.confidence || 0) : 0
     };
-    if (!data.amount || data.amount <= 0) { toast('Enter a valid amount', 'error'); return; }
+    if (dateInput) data.date = dateInput;
+    if (!data.amount || isNaN(data.amount) || data.amount <= 0) { toast('Enter a valid amount', 'error'); return; }
 
     const btn = document.getElementById('submit-expense-btn');
     btn.disabled    = true;
@@ -719,6 +779,7 @@ document.getElementById('expense-form').addEventListener('submit', async functio
         }
         closeModal();
         await Promise.all([loadStats(), loadExpenses()]);
+        refreshAiAnalytics();
     } catch (err) {
         toast('Failed to save: ' + err.message, 'error');
     } finally {
@@ -734,6 +795,7 @@ async function deleteExpense(id) {
         await apiDelete('/api/expenses/' + id);
         toast('Expense deleted', 'success');
         await Promise.all([loadStats(), loadExpenses()]);
+        refreshAiAnalytics();
     } catch (err) { toast('Delete failed', 'error'); }
 }
 
@@ -763,12 +825,13 @@ async function aiCategorize() {
         }
         
         // Auto-fill category
-        document.getElementById('expense-category').value = mappedCat;
+        setModalCategoryValue(mappedCat);
 
-        // Save current AI data for metadata persistence
+        // Save current AI data for metadata persistence without clobbering transactionType
         currentAiData = {
             merchant: result.merchant || 'Unknown',
-            confidence: result.confidence || 0.80
+            confidence: result.confidence || 0.80,
+            transactionType: document.getElementById('expense-type').value || 'debit'
         };
 
         // Display AI Analysis Card
@@ -879,6 +942,7 @@ async function addSMSAsExpense() {
         document.getElementById('sms-input').value = '';
         window._smsResult = null;
         await Promise.all([loadStats(), loadExpenses()]);
+        refreshAiAnalytics();
     } catch (err) {
         toast('Failed to save SMS expense: ' + err.message, 'error');
     }
@@ -898,7 +962,8 @@ function editSMSAsExpense() {
     
     document.getElementById('modal-title').textContent          = '✏️ Confirm & Edit Expense';
     document.getElementById('expense-amount').value             = res.amount || '';
-    document.getElementById('expense-category').value           = res.mappedCategory || 'Other';
+    setModalCategoryValue(res.mappedCategory || 'Other');
+    document.getElementById('expense-type').value               = res.transactionType || 'debit';
     document.getElementById('expense-description').value        = res.rawText || '';
     document.getElementById('expense-date').value               = res.date || new Date().toISOString().split('T')[0];
     
@@ -920,12 +985,13 @@ function editSMSAsExpense() {
 // ─── BUDGET ───────────────────────────────────────────────────────────────────
 async function saveBudget(ev) {
     ev.preventDefault();
-    const amount = parseFloat(document.getElementById('budget-input').value);
-    if (!amount || isNaN(amount) || amount < 0) { toast('Enter a valid budget', 'error'); return; }
+    const raw = document.getElementById('budget-input').value.trim();
+    const amount = raw === '' ? 0 : parseFloat(raw);
+    if (isNaN(amount) || amount < 0) { toast('Enter a valid budget', 'error'); return; }
 
     try {
         await apiPost('/api/budget', { budget: amount });
-        toast('Budget saved! 🎯', 'success');
+        toast(amount === 0 ? 'Budget cleared' : 'Budget saved! 🎯', 'success');
         await loadStats();
     } catch (err) { toast('Failed to save budget', 'error'); }
 }
@@ -947,15 +1013,17 @@ function renderBudgetSection(s) {
         fill.className   = 'progress-fill ' + (pct < 65 ? 'safe' : pct < 85 ? 'warn' : 'danger');
 
         document.getElementById('budget-pct').textContent       = `${Math.round(pct)}% used`;
-        document.getElementById('budget-remaining').textContent  = `₹${fmt(remaining)} left`;
+        document.getElementById('budget-remaining').textContent  = spent > budget
+            ? `₹${fmt(spent - budget)} over`
+            : `₹${fmt(remaining)} left`;
 
         let tip = '';
         if      (pct === 0)    tip = `🎉 Great start! You have your full budget of ₹${fmt(budget)} available this month.`;
         else if (pct < 50)     tip = `🟢 Excellent! You've spent ${Math.round(pct)}% of your budget. Keep it up!`;
         else if (pct < 65)     tip = `🟡 You've used ${Math.round(pct)}% of your budget. Stay mindful of spending.`;
         else if (pct < 85)     tip = `🟠 Warning! ${Math.round(pct)}% of budget used. Only ₹${fmt(remaining)} remaining.`;
-        else if (pct < 100)    tip = `🔴 Critical! You've spent ${Math.round(pct)}% of your budget. Slow down!`;
-        else                   tip = `🚨 Over budget! You've exceeded your ₹${fmt(budget)} limit by ₹${fmt(Math.abs(remaining))}.`;
+        else if (spent <= budget) tip = `🔴 Critical! You've spent ${Math.round(pct)}% of your budget. Slow down!`;
+        else                   tip = `🚨 Over budget! You've exceeded your ₹${fmt(budget)} limit by ₹${fmt(spent - budget)}.`;
         document.getElementById('budget-tip').textContent = tip;
 
         // Insights
@@ -965,8 +1033,8 @@ function renderBudgetSection(s) {
             <div style="display:flex;flex-direction:column;gap:12px">
                 ${topCat ? `<div style="background:var(--surface2);border:1px solid var(--border);border-radius:10px;padding:14px">
                     <div class="text-muted" style="margin-bottom:4px">Top Spending Category</div>
-                    <div style="font-size:1.1rem;font-weight:700;color:var(--text)">${CAT_ICONS[topCat.name]||''} ${topCat.name}</div>
-                    <div class="text-muted">₹${fmt(topCat.amount)} spent</div>
+                    <div style="font-size:1.1rem;font-weight:700;color:var(--text)">${CAT_ICONS[topCat.name]||''} ${escapeHtml(topCat.name)}</div>
+                    <div class="text-muted">₹${escapeHtml(fmt(topCat.amount))} spent</div>
                 </div>` : ''}
                 <div style="background:var(--surface2);border:1px solid var(--border);border-radius:10px;padding:14px">
                     <div class="text-muted" style="margin-bottom:4px">Daily Average (this month)</div>
@@ -980,9 +1048,18 @@ function renderBudgetSection(s) {
                 </div>
             </div>`;
     } else {
+        const fill = document.getElementById('budget-fill');
+        fill.style.width = '0%';
+        fill.className   = 'progress-fill safe';
         document.getElementById('budget-pct').textContent      = 'Set a budget to track';
         document.getElementById('budget-remaining').textContent = '';
         document.getElementById('budget-tip').textContent       = '💡 Set a monthly budget to track spending and get personalized tips.';
+        document.getElementById('budget-insights').innerHTML    = `
+            <div class="empty-state">
+                <div class="ei">🎯</div>
+                <h3>Set a budget first</h3>
+                <p>Add expenses to see your spending insights here</p>
+            </div>`;
     }
 }
 
@@ -1006,7 +1083,14 @@ document.getElementById('filter-category').addEventListener('change', function (
 
 function filterTransactions(q, cat) {
     let filtered = state.expenses;
-    if (q)   filtered = filtered.filter(e => e.category.toLowerCase().includes(q) || (e.description || '').toLowerCase().includes(q) || e.amount.toString().includes(q));
+    if (q) {
+        filtered = filtered.filter(e =>
+            e.category.toLowerCase().includes(q) ||
+            (e.merchant || '').toLowerCase().includes(q) ||
+            (e.description || '').toLowerCase().includes(q) ||
+            e.amount.toString().includes(q)
+        );
+    }
     if (cat) filtered = filtered.filter(e => e.category === cat);
     renderFullTransactions(filtered);
 }
@@ -1015,7 +1099,7 @@ function filterTransactions(q, cat) {
 async function exportCSV() {
     try {
         const resp = await fetch(API_URL + '/api/expenses/export', {
-            headers: { Authorization: 'Bearer ' + token }
+            credentials: 'same-origin'
         });
         if (!resp.ok) throw new Error('Export failed');
         const blob = await resp.blob();
@@ -1032,10 +1116,17 @@ async function exportCSV() {
 }
 
 // ─── LOGOUT ───────────────────────────────────────────────────────────────────
-function logout() {
+let loggingOut = false;
+async function logout() {
+    if (loggingOut) return;
+    loggingOut = true;
     localStorage.removeItem('token');
     localStorage.removeItem('username');
-    window.location.href = '/';
+    try {
+        await fetch('/api/logout', { method: 'POST', credentials: 'same-origin' });
+    } finally {
+        window.location.href = '/';
+    }
 }
 
 // ─── EVENT LISTENERS ──────────────────────────────────────────────────────────
@@ -1043,6 +1134,19 @@ document.querySelectorAll('.nav-item').forEach(btn => {
     btn.addEventListener('click', () => navigate(btn.dataset.section));
 });
 
+document.addEventListener('click', event => {
+    const button = event.target.closest('[data-expense-action]');
+    if (!button) return;
+    if (button.dataset.expenseAction === 'edit') openEditModal(button.dataset.expenseId);
+    if (button.dataset.expenseAction === 'delete') deleteExpense(button.dataset.expenseId);
+});
+
+const viewAllTxBtn = document.getElementById('view-all-tx-btn');
+if (viewAllTxBtn) viewAllTxBtn.addEventListener('click', () => navigate('transactions'));
+const mobileMenuBtn = document.getElementById('mobile-menu-btn');
+if (mobileMenuBtn) mobileMenuBtn.addEventListener('click', toggleMobileSidebar);
+const sidebarBackdrop = document.getElementById('sidebar-backdrop');
+if (sidebarBackdrop) sidebarBackdrop.addEventListener('click', closeMobileSidebar);
 document.getElementById('add-expense-btn').addEventListener('click',  openAddModal);
 document.getElementById('add-expense-btn-2').addEventListener('click', openAddModal);
 document.getElementById('export-btn').addEventListener('click',  exportCSV);

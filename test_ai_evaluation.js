@@ -176,7 +176,9 @@ async function runAIEvaluation() {
     console.log('\n--- PART 7: PHASE 4 SPENDING FORECAST & BACKTESTING ---');
     
     // Test direct FastAPI microservice endpoint with controlled monthly data
-    const fastApiUrl = 'http://127.0.0.1:8000/predict-spending';
+    const fastApiUrl = process.env.AI_FORECAST_URL || 'http://127.0.0.1:8000/predict-spending';
+    const aiHeaders = { 'Content-Type': 'application/json' };
+    if (process.env.AI_SERVICE_TOKEN) aiHeaders['X-AI-Service-Token'] = process.env.AI_SERVICE_TOKEN;
     
     // Controlled Scenario 1: Increasing Trend (May 15k, June 17k, July 19k, Aug 21k)
     const incData = {
@@ -189,10 +191,11 @@ async function runAIEvaluation() {
         category_monthly: {}
     };
 
-    const fcInc = await new Promise(resolve => {
-        const req = http.request('http://127.0.0.1:8000/predict-spending', { method: 'POST', headers: { 'Content-Type': 'application/json' } }, res => {
+    const fcInc = await new Promise((resolve, reject) => {
+        const req = http.request(fastApiUrl, { method: 'POST', headers: aiHeaders }, res => {
             let data = ''; res.on('data', c => data += c); res.on('end', () => resolve(JSON.parse(data)));
         });
+        req.on('error', reject);
         req.write(JSON.stringify(incData)); req.end();
     });
 
@@ -210,10 +213,11 @@ async function runAIEvaluation() {
         ],
         category_monthly: {}
     };
-    const fcBacktest = await new Promise(resolve => {
-        const req = http.request('http://127.0.0.1:8000/predict-spending', { method: 'POST', headers: { 'Content-Type': 'application/json' } }, res => {
+    const fcBacktest = await new Promise((resolve, reject) => {
+        const req = http.request(fastApiUrl, { method: 'POST', headers: aiHeaders }, res => {
             let data = ''; res.on('data', c => data += c); res.on('end', () => resolve(JSON.parse(data)));
         });
+        req.on('error', reject);
         req.write(JSON.stringify(backtestData)); req.end();
     });
 

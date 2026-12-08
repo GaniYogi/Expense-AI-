@@ -20,3 +20,29 @@ Thumbs.db
 
 # Log files
 *.log
+
+# Distribution archives & scratch artifacts
+Expense-AI-Clean-Source.zip
+temp_clean_dist/
+scratch/
+test/.tmp-mongo-*/
+
+# Python extra venv
+.venv/
+
+# Local database files
+*.db
+*.sqlite
+*.sqlite3
+*.bson
+dump/
+
+# Temporary backup folders
+*Backup*/
+*-backup*/
+*.bak
+tmp/
+temp/
+
+# All generated archives
+*.zip

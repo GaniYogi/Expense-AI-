@@ -5,7 +5,11 @@
     "main": "app.js",
     "scripts": {
         "start": "node app.js",
-        "dev": "nodemon app.js"
+        "dev": "nodemon app.js",
+        "test": "node test/run_all.js"
+    },
+    "engines": {
+        "node": ">=18.0.0"
     },
     "dependencies": {
         "@google/generative-ai": "^0.24.1",

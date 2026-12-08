@@ -1,0 +1,221 @@
+const assert = require('assert');
+const http = require('http');
+
+const SERVER_URL = process.env.TEST_SERVER_URL || 'http://localhost:3000';
+const AI_BASE_URL = process.env.TEST_AI_BASE_URL || 'http://127.0.0.1:8000';
+const AI_TOKEN = process.env.AI_SERVICE_TOKEN || '';
+
+function request(baseUrl, method, reqPath, body = null, headers = {}) {
+    return new Promise((resolve, reject) => {
+        const url = new URL(baseUrl + reqPath);
+        const payload = body !== null ? JSON.stringify(body) : null;
+        const req = http.request({
+            method,
+            hostname: url.hostname,
+            port: url.port,
+            path: url.pathname + url.search,
+            headers: {
+                ...(payload !== null ? { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(payload) } : {}),
+                ...headers
+            }
+        }, (res) => {
+            let raw = '';
+            res.on('data', chunk => raw += chunk);
+            res.on('end', () => {
+                let parsed = null;
+                try { parsed = raw ? JSON.parse(raw) : {}; } catch (_) { parsed = null; }
+                resolve({ status: res.statusCode, headers: res.headers, body: parsed, raw });
+            });
+        });
+        req.on('error', reject);
+        if (payload !== null) req.write(payload);
+        req.end();
+    });
+}
+
+async function run() {
+    console.log('==================================================');
+    console.log('RUNNING AUDIT REGRESSION & PRODUCTION CHECKS');
+    console.log('==================================================\n');
+
+    const ts = Date.now();
+    const origin = new URL(SERVER_URL).origin;
+
+    // 1. Health check & security headers
+    const health = await request(SERVER_URL, 'GET', '/health');
+    assert.strictEqual(health.status, 200, 'GET /health must return 200');
+    assert.strictEqual(health.body.status, 'ok');
+    assert.strictEqual(health.body.db, 'connected');
+    assert.strictEqual(health.headers['x-powered-by'], undefined, 'X-Powered-By must be disabled');
+    assert.strictEqual(health.headers['x-content-type-options'], 'nosniff');
+    assert.strictEqual(health.headers['x-frame-options'], 'DENY');
+    assert.ok(health.headers['content-security-policy'], 'CSP header must be present');
+    console.log('1. Health & Security Headers: PASS');
+
+    // 2. Weak password & case-insensitive username uniqueness
+    const weakReg = await request(SERVER_URL, 'POST', '/api/register', {
+        username: `WeakUser_${ts}`,
+        email: `weak_${ts}@example.com`,
+        password: 'short'
+    });
+    assert.strictEqual(weakReg.status, 400, 'Password < 8 chars must be rejected');
+
+    const userMain = {
+        username: `CaseUser_${ts}`,
+        email: `case_${ts}@example.com`,
+        password: 'Password123'
+    };
+    const regOk = await request(SERVER_URL, 'POST', '/api/register', userMain);
+    assert.strictEqual(regOk.status, 201);
+
+    const regDupCase = await request(SERVER_URL, 'POST', '/api/register', {
+        username: `caseuser_${ts}`,
+        email: `case2_${ts}@example.com`,
+        password: 'Password123'
+    });
+    assert.strictEqual(regDupCase.status, 409, 'Case-insensitive duplicate username must return 409');
+    console.log('2. Password Strength & Case-Insensitive Username Uniqueness: PASS');
+
+    // 3. Browser cookie auth + CSRF origin protection
+    const browserLogin = await request(SERVER_URL, 'POST', '/api/login', {
+        username: userMain.username,
+        password: userMain.password
+    }, { Origin: origin });
+    assert.strictEqual(browserLogin.status, 200);
+    assert.strictEqual(browserLogin.body.token, undefined, 'Browser login with Origin must not return JWT in JSON body');
+    const setCookie = browserLogin.headers['set-cookie'] || [];
+    const authCookieHeader = setCookie.map(c => c.split(';')[0]).find(c => c.startsWith('expenseai_auth='));
+    assert.ok(authCookieHeader, 'HttpOnly auth cookie must be set');
+    assert.ok(setCookie.some(c => /HttpOnly/i.test(c) && /SameSite=Strict/i.test(c)), 'Cookie flags HttpOnly and SameSite=Strict must be set');
+
+    const sessionRes = await request(SERVER_URL, 'GET', '/api/session', null, { Cookie: authCookieHeader });
+    assert.strictEqual(sessionRes.status, 200);
+    assert.strictEqual(sessionRes.body.username, userMain.username);
+    assert.strictEqual(sessionRes.headers['cache-control'], 'no-store');
+
+    // CSRF check: cookie auth POST without Origin/Referer must be rejected with 403
+    const csrfBlocked = await request(SERVER_URL, 'POST', '/api/budget', { budget: 5000 }, { Cookie: authCookieHeader });
+    assert.strictEqual(csrfBlocked.status, 403, 'Cookie-authenticated POST without Origin must be blocked');
+
+    // CSRF check: cookie auth POST with evil Origin must be rejected with 403
+    const evilOriginBlocked = await request(SERVER_URL, 'POST', '/api/budget', { budget: 5000 }, {
+        Cookie: authCookieHeader,
+        Origin: 'https://evil.example.com'
+    });
+    assert.strictEqual(evilOriginBlocked.status, 403, 'Untrusted Origin must be blocked');
+
+    // 3b. Reverse-proxy HTTPS origin check (TRUST_PROXY=1)
+    const proxyOrigin = origin.replace(/^http:/, 'https:');
+    const proxyBudget = await request(SERVER_URL, 'POST', '/api/budget', { budget: 12000 }, {
+        Cookie: authCookieHeader,
+        Origin: proxyOrigin,
+        'X-Forwarded-Proto': 'https',
+        'X-Forwarded-For': '198.51.100.42'
+    });
+    assert.strictEqual(proxyBudget.status, 200, 'Trusted HTTPS Origin behind reverse proxy must succeed');
+
+    // Trusted Origin works
+    const budgetSet = await request(SERVER_URL, 'POST', '/api/budget', { budget: 15000 }, {
+        Cookie: authCookieHeader,
+        Origin: origin
+    });
+    assert.strictEqual(budgetSet.status, 200);
+    assert.strictEqual(budgetSet.body.budget, 15000);
+
+    // Budget reset to 0 works
+    const budgetReset = await request(SERVER_URL, 'POST', '/api/budget', { budget: 0 }, {
+        Cookie: authCookieHeader,
+        Origin: origin
+    });
+    assert.strictEqual(budgetReset.status, 200);
+    assert.strictEqual(budgetReset.body.budget, 0);
+    console.log('3. HttpOnly Cookie Auth, CSRF Origin Protection & Budget CRUD: PASS');
+
+    // 4. Expense validation, empty date handling, upper bound, debit/credit stats, CSV export
+    const hugeAmt = await request(SERVER_URL, 'POST', '/api/expenses', {
+        amount: 1e15,
+        category: 'Other'
+    }, { Cookie: authCookieHeader, Origin: origin });
+    assert.strictEqual(hugeAmt.status, 400, 'Amount > 1e12 must be rejected');
+
+    const emptyDatePost = await request(SERVER_URL, 'POST', '/api/expenses', {
+        amount: 500,
+        category: 'Food & Dining',
+        description: '=SUM(A1:A2)',
+        merchant: 'Swiggy',
+        date: ''
+    }, { Cookie: authCookieHeader, Origin: origin });
+    assert.strictEqual(emptyDatePost.status, 201, 'Empty date on POST should default to now');
+
+    const creditPost = await request(SERVER_URL, 'POST', '/api/expenses', {
+        amount: 2000,
+        category: 'Other',
+        description: 'Salary bonus',
+        transactionType: 'credit'
+    }, { Cookie: authCookieHeader, Origin: origin });
+    assert.strictEqual(creditPost.status, 201);
+
+    const badDatePut = await request(SERVER_URL, 'PUT', `/api/expenses/${emptyDatePost.body._id}`, {
+        date: ''
+    }, { Cookie: authCookieHeader, Origin: origin });
+    assert.strictEqual(badDatePut.status, 400, 'Empty date on PUT must be rejected');
+
+    const stats = await request(SERVER_URL, 'GET', '/api/stats', null, { Cookie: authCookieHeader });
+    assert.strictEqual(stats.status, 200);
+    assert.strictEqual(stats.body.total, 500, 'Debit total should exclude credit');
+    assert.strictEqual(stats.body.totalIncome, 2000, 'Income total should sum credits');
+    assert.strictEqual(stats.body.count, 2);
+
+    const csvRes = await request(SERVER_URL, 'GET', '/api/expenses/export', null, { Cookie: authCookieHeader });
+    assert.strictEqual(csvRes.status, 200);
+    assert.ok(csvRes.headers['content-type'].includes('text/csv'));
+    assert.ok(csvRes.raw.includes("'=SUM(A1:A2)"), 'CSV formula injection must be neutralized');
+    console.log('4. Expense Validation, Stats, and CSV Formula Neutralization: PASS');
+
+    // 5. AI Service Security & SMS Credit-Card Edge Cases
+    if (AI_TOKEN) {
+        const unauthAi = await request(AI_BASE_URL, 'POST', '/predict', { text: 'Swiggy 200' });
+        assert.strictEqual(unauthAi.status, 401, 'Direct AI call without token must return 401');
+    }
+
+    const ccDebitSms = await request(SERVER_URL, 'POST', '/api/parse-sms', {
+        sms: 'Your Credit Card ending 1234 was charged Rs. 500 at Swiggy on 13-Aug-2026.'
+    }, { Cookie: authCookieHeader, Origin: origin });
+    assert.strictEqual(ccDebitSms.status, 200);
+    assert.strictEqual(ccDebitSms.body.transactionType, 'debit', 'Credit card charge must be classified as debit');
+    assert.strictEqual(ccDebitSms.body.merchant, 'Swiggy');
+
+    const dmartSms = await request(SERVER_URL, 'POST', '/api/parse-sms', {
+        sms: 'Spent Rs 1,200 at D-Mart groceries on 13-Aug-2026.'
+    }, { Cookie: authCookieHeader, Origin: origin });
+    assert.strictEqual(dmartSms.status, 200);
+    assert.strictEqual(dmartSms.body.merchant, 'D-Mart');
+
+    const decForecast = await request(AI_BASE_URL, 'POST', '/predict-spending', {
+        monthly_spending: [
+            { month: '2026-10', amount: 10000 },
+            { month: '2026-11', amount: 12000 },
+            { month: '2026-12', amount: 14000 }
+        ]
+    }, AI_TOKEN ? { 'X-AI-Service-Token': AI_TOKEN } : {});
+    assert.strictEqual(decForecast.status, 200);
+    assert.strictEqual(decForecast.body.forecast.month, '2027-01', 'December must roll over to next year January');
+    console.log('5. AI Auth, Credit Card SMS Fix, Merchant & Dec Rollover: PASS');
+
+    // 6. Logout clears session
+    const logoutRes = await request(SERVER_URL, 'POST', '/api/logout', {}, {
+        Cookie: authCookieHeader,
+        Origin: origin
+    });
+    assert.strictEqual(logoutRes.status, 200);
+    console.log('6. Logout Flow: PASS');
+
+    console.log('\n==================================================');
+    console.log('ALL AUDIT REGRESSION TESTS PASSED! ✅');
+    console.log('==================================================');
+}
+
+run().catch(err => {
+    console.error('Audit regression test failed:', err);
+    process.exit(1);
+});
